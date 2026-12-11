@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import time
+from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
 from rich.table import Table
 
+from uscap.capture import CaptureConfig, CaptureError, CaptureSession
 from uscap.device import scan_storage_devices
+from uscap.formatter import JsonlFormatter, TableFormatter
+from uscap.models import Phase, UnifiedPacket
 from uscap.parser import auto_decode, decode_usb_errno, parse_hex_bytes
 
 app = typer.Typer(
@@ -143,3 +149,125 @@ def decode_payload(
         for field_name, field_val in info.details.items():
             detail_table.add_row(field_name, field_val)
         console.print(detail_table)
+
+
+def _parse_phases_option(phases_csv: str | None) -> set[Phase] | None:
+    if not phases_csv:
+        return None
+    lookup = {p.value.lower(): p for p in Phase}
+    selected: set[Phase] = set()
+    for raw_tok in phases_csv.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        matched = lookup.get(tok.lower())
+        if matched is None:
+            valid = ", ".join(p.value for p in Phase)
+            raise typer.BadParameter(f"Unknown phase '{tok}'. Valid values: {valid}")
+        selected.add(matched)
+    return selected or None
+
+
+@app.command("cap")
+def capture_command(
+    dev: str = typer.Option(
+        ...,
+        "--dev",
+        "-d",
+        help="Target USB Mass Storage device (Bus.Addr, /dev/sdX, /dev/sgX, or VID:PID). Required.",
+    ),
+    phases: str | None = typer.Option(
+        None,
+        "--phases",
+        "-p",
+        help="Comma-separated Phase filter (e.g. CDB,IN,OUT,SENSE,USTS,RESET).",
+    ),
+    fmt: str = typer.Option(
+        "table",
+        "--format",
+        "-f",
+        help="Output format: table or jsonl.",
+    ),
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Write JSONL capture trace to file (created with 0600 permissions).",
+        ),
+    ] = None,
+    duration: float | None = typer.Option(
+        None,
+        "--duration",
+        help="Stop automatically after N seconds (default: run until Ctrl+C or PNP remove).",
+    ),
+    snaplen: int = typer.Option(
+        64,
+        "--snaplen",
+        help="Maximum Bulk/Isoc data payload bytes to retain (headers are never truncated).",
+    ),
+    wide: bool = typer.Option(
+        False,
+        "--wide",
+        help="Include EP and Tag columns in table output.",
+    ),
+    no_pnp: bool = typer.Option(
+        False,
+        "--no-pnp",
+        help="Disable AF_NETLINK PNP hot-plug monitoring.",
+    ),
+) -> None:
+    """Capture live dual-layer USB + SCSI traffic for a specific USB Mass Storage device."""
+    norm_fmt = fmt.strip().lower()
+    if norm_fmt not in ("table", "jsonl"):
+        raise typer.BadParameter("Format must be 'table' or 'jsonl'.")
+
+    phase_filter = _parse_phases_option(phases)
+    cfg = CaptureConfig(
+        dev=dev,
+        phases=phase_filter,
+        snaplen=snaplen,
+        jsonl_path=output,
+        enable_pnp=not no_pnp,
+    )
+    session = CaptureSession(cfg)
+    table_fmt = TableFormatter(wide=wide)
+    jsonl_fmt = JsonlFormatter()
+
+    def _emit_packet(pkt: UnifiedPacket) -> None:
+        if norm_fmt == "jsonl":
+            typer.echo(jsonl_fmt.format_packet(pkt))
+        else:
+            console.print(table_fmt.format_rich_row(pkt))
+
+    session.subscribe(_emit_packet)
+
+    try:
+        session.start()
+    except CaptureError as exc:
+        console.print(f"[bold red]Capture failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if norm_fmt == "table":
+        hdr, sep = table_fmt.header_lines()
+        console.print(hdr, style="bold")
+        console.print(sep, style="dim")
+
+    try:
+        if duration is not None and duration > 0:
+            session.wait_until_stopped(timeout=duration)
+        else:
+            while session.is_running():
+                time.sleep(0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stats = session.stop()
+
+    if norm_fmt == "table":
+        note = " (stopped: target PNP remove)" if stats.stopped_by_pnp_remove else ""
+        console.print(
+            f"\n[dim]Captured {stats.total_packets} packets "
+            f"({stats.error_count} errors, {stats.dropped_packets} dropped) "
+            f"in {stats.duration_ms:.1f} ms{note}[/dim]"
+        )

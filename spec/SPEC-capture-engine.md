@@ -60,7 +60,7 @@ tests/
 - **跨執行緒重排視窗**：`MonotonicMerger` 以最小堆積（`heapq`）暫存事件 `reorder_window_ms = 5.0`（可設定），依 `ts_us` 排序後才賦予單調遞增 `seq`、計算 `rel_us = float(ts_us - first_ts_us)` 與 `delta_us = float(ts_us - prev_ts_us)`；結束擷取時完整 flush 堆積內剩餘封包。
 
 ### 2. `usbmon` Binary 封包解構與 `snaplen` 保護
-- 明確以 `struct.Struct("<QBBbbHBBqqiiII8sII")`（64 bytes，對齊 Linux 64-bit `struct usbmon_packet`）解析 binary 事件。
+- 明確以 `struct.Struct("<QBBBBHbbqiiII8siiII")`（64 bytes，對齊 Linux 64-bit `struct usbmon_packet`）解析 binary 事件。
 - 配對 URB Submit (`'S'`) 與 Complete (`'C'`)／Error (`'E'`) 事件（依 `urb_id` 與 `epnum`），採 **Bus Hound 風格單列合併**：
   - `OUT` 封包保留 `'S'` 階段的送出資料，`IN` / `CTL` 封包取 `'C'` 階段的回傳資料與狀態；於 `'C'` 完成時輸出 **1 筆 `UnifiedPacket`**，並於 `details["urb_latency_us"]` 記錄 `complete_ts - submit_ts` 耗時。
   - 停止擷取時若仍有尚未收到 `'C'` 的孤兒 `'S'`（例如裝置卡死未回呼），flush 並標記 `details["urb_state"] = "pending"`（`is_error=True`），避免遺漏卡死請求。

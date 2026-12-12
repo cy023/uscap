@@ -271,3 +271,23 @@ def capture_command(
             f"({stats.error_count} errors, {stats.dropped_packets} dropped) "
             f"in {stats.duration_ms:.1f} ms{note}[/dim]"
         )
+
+
+@app.command("tui")
+def tui_command(
+    dev: str | None = typer.Option(
+        None,
+        "--dev",
+        "-d",
+        help="Optional initial USB Mass Storage device selector to pre-select in the TUI.",
+    ),
+    snaplen: int = typer.Option(
+        64,
+        "--snaplen",
+        help="Maximum Bulk/Isoc data payload bytes to retain (headers are never truncated).",
+    ),
+) -> None:
+    """Launch the interactive Textual terminal monitor."""
+    from uscap.tui import run_tui
+
+    run_tui(dev=dev, snaplen=snaplen)

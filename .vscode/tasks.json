@@ -1,0 +1,30 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "uscap: Launch TUI",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/uscap tui",
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "uscap: List USB Storage Devices",
+      "type": "shell",
+      "command": "${workspaceFolder}/.venv/bin/uscap list",
+      "presentation": {
+        "echo": true,
+        "reveal": "always",
+        "focus": false,
+        "panel": "shared"
+      },
+      "problemMatcher": []
+    }
+  ]
+}

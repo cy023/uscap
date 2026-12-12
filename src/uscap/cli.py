@@ -291,3 +291,11 @@ def tui_command(
     from uscap.tui import run_tui
 
     run_tui(dev=dev, snaplen=snaplen)
+
+
+@app.command("mcp")
+def mcp_command() -> None:
+    """Start the FastMCP stdio server for AI coding agents."""
+    from uscap.mcp_server import run_mcp_server
+
+    run_mcp_server()

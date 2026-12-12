@@ -130,6 +130,74 @@ def test_monotonic_merger_reorders_out_of_order_events_and_computes_deltas() -> 
     assert tail[0].delta_us == 7000.0
 
 
+def test_monotonic_merger_never_emits_negative_delta_on_late_event() -> None:
+    merger = MonotonicMerger(reorder_window_ms=5.0)
+
+    # First two events drain normally (high-water ts = 10_020_000)
+    emitted = merger.push(
+        RawEvent(
+            ts_us=10_000_000,
+            layer="USB",
+            dev="2.4",
+            phase=Phase.OUT,
+            raw_hex="55 53 42 43",
+            full_len=31,
+            desc="CBW",
+        )
+    )
+    emitted.extend(
+        merger.push(
+            RawEvent(
+                ts_us=10_020_000,
+                layer="USB",
+                dev="2.4",
+                phase=Phase.IN,
+                raw_hex="55 53 42 53",
+                full_len=13,
+                desc="CSW",
+            )
+        )
+    )
+    # Drain both via wall clock advancing past window
+    emitted.extend(merger.drain_ready(10_030_000))
+    assert len(emitted) == 2
+    assert emitted[0].delta_us == 0.0
+    assert emitted[1].delta_us == 20_000.0
+
+    # Late ftrace event arrives AFTER the window with an older ts_us (9_999_500 < first_ts!)
+    late_out = merger.push(
+        RawEvent(
+            ts_us=9_999_500,
+            layer="SCSI",
+            dev="2:0:0:0",
+            phase=Phase.CDB,
+            raw_hex="28 00 00 00 00 00 00 00 08 00",
+            full_len=10,
+            desc="READ(10)",
+        )
+    )
+    assert len(late_out) == 1
+    assert late_out[0].delta_us >= 0.0
+    assert late_out[0].rel_us >= 0.0
+    assert late_out[0].details["late_arrival_us"] == "20500"
+
+    # Next normal event computes delta from high-water mark (10_020_000), NOT rolled back!
+    next_out = merger.push(
+        RawEvent(
+            ts_us=10_025_000,
+            layer="USB",
+            dev="2.4",
+            phase=Phase.OUT,
+            raw_hex="55 53 42 43",
+            full_len=31,
+            desc="CBW2",
+        )
+    )
+    next_out.extend(merger.flush_all())
+    assert len(next_out) == 1
+    assert next_out[0].delta_us == 5_000.0
+
+
 def _zero_offset_calibrator() -> ClockCalibrator:
     return ClockCalibrator(clock_gettime_ns=lambda _cid: 0)
 

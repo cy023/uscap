@@ -89,10 +89,10 @@ show_status() {
   instance_dir="${tracefs_root:+${tracefs_root}/instances/${INSTANCE_NAME}}"
 
   echo "=== uscap Environment Status ==="
-  if lsmod 2>/dev/null | grep -q '^usbmon\b'; then
-    echo "[OK]   usbmon kernel module loaded"
+  if lsmod 2>/dev/null | grep -q '^usbmon\b' || compgen -G "/dev/usbmon*" >/dev/null 2>&1; then
+    echo "[OK]   usbmon available (kernel module or built-in)"
   else
-    echo "[MISS] usbmon kernel module NOT loaded (run: sudo ./scripts/setup_env.sh)"
+    echo "[MISS] usbmon NOT loaded (run: sudo ./scripts/setup_env.sh)"
   fi
 
   if compgen -G "/dev/usbmon*" >/dev/null 2>&1; then
@@ -209,6 +209,10 @@ EOF
   # Keep tracing idle until CaptureSession.start() enables it
   echo 0 > "$instance_dir/tracing_on"
   echo mono > "$instance_dir/trace_clock"
+  # Wake trace_pipe immediately on every SCSI event (Linux 6.2+/7.0 defaults to 50%)
+  if [[ -w "$instance_dir/buffer_percent" ]]; then
+    echo 0 > "$instance_dir/buffer_percent"
+  fi
 
   for ev in "${SCSI_EVENTS[@]}"; do
     local enable_file="${instance_dir}/events/scsi/${ev}/enable"

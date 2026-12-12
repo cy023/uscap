@@ -98,14 +98,14 @@ class ClockCalibrator:
 class MonotonicMerger:
     """Min-heap reordering window resolving cross-thread arrival jitter."""
 
-    def __init__(self, *, reorder_window_ms: float = 5.0) -> None:
+    def __init__(self, *, reorder_window_ms: float = 25.0) -> None:
         self._window_us = int(reorder_window_ms * 1000.0)
         self._heap: list[tuple[int, int, RawEvent]] = []
         self._insert_counter = 0
         self._max_ts_us: int | None = None
         self._seq = 0
         self._first_ts_us: int | None = None
-        self._prev_ts_us: int | None = None
+        self._high_water_ts_us: int | None = None
 
     def push(self, event: RawEvent) -> list[UnifiedPacket]:
         self._insert_counter += 1
@@ -136,15 +136,23 @@ class MonotonicMerger:
 
     def _emit(self, ev: RawEvent) -> UnifiedPacket:
         self._seq += 1
-        if self._first_ts_us is None:
+        details = dict(ev.details)
+        if self._first_ts_us is None or self._high_water_ts_us is None:
             self._first_ts_us = ev.ts_us
+            self._high_water_ts_us = ev.ts_us
             rel_us = 0.0
+            delta_us = 0.0
+        elif ev.ts_us < self._high_water_ts_us:
+            # Event arrived later than the reordering window (or orphan submit on stop):
+            # preserve diagnostic lag in details without emitting negative deltas or
+            # rolling the monotonic watermark backwards.
+            details["late_arrival_us"] = str(self._high_water_ts_us - ev.ts_us)
+            rel_us = max(0.0, float(ev.ts_us - self._first_ts_us))
             delta_us = 0.0
         else:
             rel_us = float(ev.ts_us - self._first_ts_us)
-            prev_ts = self._prev_ts_us if self._prev_ts_us is not None else ev.ts_us
-            delta_us = float(ev.ts_us - prev_ts)
-        self._prev_ts_us = ev.ts_us
+            delta_us = float(ev.ts_us - self._high_water_ts_us)
+            self._high_water_ts_us = ev.ts_us
         return UnifiedPacket(
             seq=self._seq,
             ts_us=ev.ts_us,
@@ -158,7 +166,7 @@ class MonotonicMerger:
             raw_hex=ev.raw_hex,
             full_len=ev.full_len,
             desc=ev.desc,
-            details=dict(ev.details),
+            details=details,
             is_error=ev.is_error,
         )
 
@@ -977,7 +985,7 @@ class FtraceScsiParser:
         if not m:
             return []
 
-        ts_us = int(m.group(1)) * 1_000_000 + int(m.group(2))
+        ts_us = int(m.group(1)) * 1_000_000 + int(m.group(2).ljust(6, "0")[:6])
         event_name = m.group(3)
         body = m.group(4)
 
@@ -1228,9 +1236,10 @@ class FtraceScsiReader:
             return
         buf = ""
         while not stop_event.is_set():
-            ready, _, _ = select.select([self._pipe_fd], [], [], 0.05)
-            if not ready:
-                continue
+            # On Linux 6.2+/7.0, tracefs defaults buffer_percent=50 so select() may not
+            # wake immediately for small bursts. Poll with a short timeout and still try
+            # a non-blocking read() so SCSI events drain within <= 10 ms.
+            select.select([self._pipe_fd], [], [], 0.01)
             try:
                 chunk = os.read(self._pipe_fd, 65536)
             except BlockingIOError:
@@ -1421,7 +1430,7 @@ class CaptureConfig:
     phases: set[Phase] | None = None
     snaplen: int = 64
     max_buffer: int = 50_000
-    reorder_window_ms: float = 5.0
+    reorder_window_ms: float = 25.0
     jsonl_path: Path | None = None
     enable_pnp: bool = True
     trace_dir: Path | None = None

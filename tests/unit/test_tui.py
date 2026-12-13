@@ -8,11 +8,12 @@ import stat
 from collections.abc import Callable
 from pathlib import Path
 
-from textual.widgets import Button, DataTable, Static
+from textual.widgets import Button, DataTable, Input, Static
 
 from uscap.capture import CaptureConfig, CaptureStats
+from uscap.formatter import JsonlFormatter
 from uscap.models import Phase, StorageDevice, UnifiedPacket
-from uscap.tui import UscapApp
+from uscap.tui import UscapApp, format_duration_us
 
 
 class _MockSession:
@@ -259,3 +260,164 @@ async def test_tui_handles_2000_packet_burst_via_batched_flush(tmp_path: Path) -
         await pilot.press("e")
         await pilot.pause()
         assert table.row_count == 4
+
+
+def test_format_duration_us_smart_and_raw_modes() -> None:
+    assert format_duration_us(0.0, smart=True) == "0.0us"
+    assert format_duration_us(580.9, smart=True) == "580.9us"
+    assert format_duration_us(12_450.0, smart=True) == "12.45ms"
+    assert format_duration_us(2_345_678.0, smart=True) == "2.346s"
+    assert format_duration_us(12_450.0, smart=False) == "12450.000"
+
+
+async def test_tui_v1_1_search_layer_error_jump_inspector_copy_and_replay(tmp_path: Path) -> None:
+    # Prepare an offline .jsonl trace with mixed USB/SCSI rows and two error rows
+    replay_file = tmp_path / "trace.jsonl"
+    fmt = JsonlFormatter()
+    sample_pkts = [
+        UnifiedPacket(
+            seq=1,
+            ts_us=1_000_000,
+            rel_us=0.0,
+            delta_us=0.0,
+            layer="SCSI",
+            dev="2:0:0:0",
+            tag=42,
+            phase=Phase.CDB,
+            raw_hex="28 00 00 00 01 00 00 00 08 00",
+            full_len=10,
+            desc="READ(10) (LBA=256, blocks=8)",
+        ),
+        UnifiedPacket(
+            seq=2,
+            ts_us=1_000_250,
+            rel_us=250.0,
+            delta_us=250.0,
+            layer="USB",
+            dev="2.4",
+            ep="EP1 IN",
+            tag=42,
+            phase=Phase.USTS,
+            raw_hex="de ad be ef",
+            full_len=4,
+            desc="-32 EPIPE (STALL)",
+            details={"urb_latency_us": "80", "bushound_equiv": "USBD_STATUS_STALL_PID"},
+            is_error=True,
+        ),
+        UnifiedPacket(
+            seq=3,
+            ts_us=1_005_000,
+            rel_us=5_000.0,
+            delta_us=4_750.0,
+            layer="USB",
+            dev="2.4",
+            ep="EP2 OUT",
+            tag=43,
+            phase=Phase.OUT,
+            raw_hex="55 53 42 43",
+            full_len=31,
+            desc="CBW REQUEST SENSE",
+        ),
+        UnifiedPacket(
+            seq=4,
+            ts_us=2_500_000,
+            rel_us=1_500_000.0,
+            delta_us=1_495_000.0,
+            layer="SCSI",
+            dev="2:0:0:0",
+            tag=43,
+            phase=Phase.SENSE,
+            raw_hex="70 00 02 00 00 00 00 0a 00 00 00 00 3a 00",
+            full_len=18,
+            desc="NOT READY / MEDIUM NOT PRESENT",
+            details={"late_arrival_us": "1200"},
+            is_error=True,
+        ),
+    ]
+    replay_file.write_text(
+        "\n".join(fmt.format_packet(p) for p in sample_pkts) + "\n",
+        encoding="utf-8",
+    )
+
+    copied: list[str] = []
+    app = UscapApp(
+        device_scanner=lambda: [],
+        replay_path=replay_file,
+        export_dir=tmp_path,
+    )
+    app.copy_to_clipboard = lambda text: copied.append(text)  # type: ignore[method-assign]
+
+    async with app.run_test(size=(110, 30)) as pilot:
+        await pilot.pause()
+
+        # Replay mode: [REPLAY] in status bar, Start disabled, all 4 rows loaded, 9 columns (w/ Tag)
+        status_text = str(app.query_one("#status-bar", Static).render())
+        assert "[REPLAY]" in status_text
+        assert app.query_one("#btn-start", Button).disabled is True
+
+        table = app.query_one("#packet-table", DataTable)
+        assert table.row_count == 4
+        # Columns: Seq, Device, Phase, EP, Tag, Data, Description, Time, Delta
+        assert len(table.columns) == 9
+
+        # Smart time unit toggle ('u'): switches between smart (1.500s) and raw us (1500000.000)
+        assert "1.500s" in str(table.get_row_at(3)[7])
+        await pilot.press("u")
+        await pilot.pause()
+        assert "1500000.000" in str(table.get_row_at(3)[7])
+        await pilot.press("u")
+        await pilot.pause()
+
+        # Jump next/prev error ('n' / 'N') while keeping all 4 rows visible!
+        table.move_cursor(row=0)
+        await pilot.pause()
+        await pilot.press("n")
+        await pilot.pause()
+        assert table.cursor_row == 1  # seq 2 (USTS)
+
+        # Copy hex ('y') copies selected row's raw_hex via clipboard
+        await pilot.press("y")
+        await pilot.pause()
+        assert copied == ["de ad be ef"]
+
+        await pilot.press("n")
+        await pilot.pause()
+        assert table.cursor_row == 3  # seq 4 (SENSE)
+        await pilot.press("N")
+        await pilot.pause()
+        assert table.cursor_row == 1  # back to seq 2
+
+        # Layer toggle ('l'): ALL -> USB (2 rows) -> SCSI (2 rows) -> ALL (4 rows)
+        await pilot.press("l")
+        await pilot.pause()
+        assert table.row_count == 2
+        await pilot.press("l")
+        await pilot.pause()
+        assert table.row_count == 2
+        await pilot.press("l")
+        await pilot.pause()
+        assert table.row_count == 4
+
+        # Live search ('/'): filter by "stall" -> 1 row, Esc clears & hides search bar
+        search_bar = app.query_one("#search-input", Input)
+        assert search_bar.display is False
+        await pilot.press("/")
+        await pilot.pause()
+        assert search_bar.display is True
+        search_bar.value = "stall"
+        await pilot.pause()
+        assert table.row_count == 1
+        await pilot.press("escape")
+        await pilot.pause()
+        assert search_bar.display is False
+        assert table.row_count == 4
+
+        # Toggle bottom Inspector collapse/expand ('i')
+        inspector = app.query_one("#inspector")
+        assert inspector.display is True
+        await pilot.press("i")
+        await pilot.pause()
+        assert inspector.display is False
+        await pilot.press("i")
+        await pilot.pause()
+        assert inspector.display is True

@@ -8,12 +8,14 @@ from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 
+from rich.markup import escape
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, DataTable, Footer, Header, Select, Static
+from textual.widgets import Button, DataTable, Footer, Header, Input, Select, Static
 
 from uscap.capture import CaptureConfig, CaptureError, CaptureSession, open_secure_file
 from uscap.device import scan_storage_devices
@@ -24,6 +26,8 @@ from uscap.formatter import (
     format_hex_grouped,
 )
 from uscap.models import Phase, StorageDevice, UnifiedPacket
+
+LayerFilter = Literal["ALL", "USB", "SCSI"]
 
 FILTER_PHASES: tuple[Phase, ...] = (
     Phase.CTL,
@@ -54,9 +58,23 @@ KEY_TO_PHASE: dict[str, Phase] = {
     "0": Phase.OK,
 }
 
+_LAYER_CYCLE: tuple[LayerFilter, ...] = ("ALL", "USB", "SCSI")
+
+
+def format_duration_us(value_us: float, *, smart: bool = True) -> str:
+    """Format microsecond timestamp/delta as human-scaled us/ms/s or raw microseconds."""
+    if not smart:
+        return f"{value_us:.3f}"
+    abs_val = abs(value_us)
+    if abs_val < 1_000.0:
+        return f"{value_us:.1f}us"
+    if abs_val < 1_000_000.0:
+        return f"{value_us / 1_000.0:.2f}ms"
+    return f"{value_us / 1_000_000.0:.3f}s"
+
 
 class UscapApp(App[None]):
-    """Non-blocking Textual TUI for live dual-layer USB + SCSI packet inspection."""
+    """Non-blocking compact Textual TUI for live dual-layer USB + SCSI inspection & replay."""
 
     TITLE = "uscap — USB + SCSI Dual-Layer Capture"
     BATCH_INTERVAL_SEC: float = 0.075
@@ -65,29 +83,40 @@ class UscapApp(App[None]):
 
     CSS = """
     #control-bar {
-        height: 3;
+        height: 1;
         padding: 0 1;
+        background: $surface;
         align-vertical: middle;
     }
     #dev-select {
         width: 1fr;
-        min-width: 34;
+        min-width: 30;
     }
     #control-bar Button {
         margin-left: 1;
-        min-width: 10;
+        min-width: 6;
     }
     #phase-bar {
-        height: 3;
+        height: 1;
         padding: 0 1;
+        background: $surface-darken-1;
         align-vertical: middle;
     }
     .phase-btn {
-        min-width: 7;
+        min-width: 4;
         margin-right: 1;
     }
     .phase-off {
-        opacity: 0.45;
+        opacity: 0.40;
+    }
+    #btn-layer {
+        min-width: 6;
+        margin-right: 1;
+    }
+    #search-input {
+        height: 1;
+        padding: 0 1;
+        display: none;
     }
     #packet-table {
         height: 2fr;
@@ -95,7 +124,7 @@ class UscapApp(App[None]):
     }
     #inspector {
         height: 1fr;
-        min-height: 8;
+        min-height: 7;
         border: solid $secondary;
     }
     #hex-pane, #detail-pane {
@@ -108,20 +137,28 @@ class UscapApp(App[None]):
     #status-bar {
         height: 1;
         padding: 0 1;
-        background: $surface-darken-1;
+        background: $surface-darken-2;
         color: $text;
     }
     """
 
     BINDINGS = [
         Binding("s", "toggle_capture", "Start/Stop"),
+        Binding("slash", "open_search", "Search"),
+        Binding("escape", "close_search", "Clear Search", show=False),
+        Binding("n", "next_error", "Next Err"),
+        Binding("N", "prev_error", "Prev Err", show=False),
+        Binding("l", "cycle_layer", "Layer"),
+        Binding("u", "toggle_time_unit", "Unit"),
+        Binding("i", "toggle_inspector", "Inspector"),
+        Binding("y", "copy_hex", "Copy Hex"),
+        Binding("e", "toggle_errors_only", "Err Only"),
+        Binding("a", "enable_all_phases", "All", show=False),
+        Binding("f", "toggle_autoscroll", "Follow"),
         Binding("c", "clear_packets", "Clear"),
-        Binding("x", "export_jsonl", "Export JSONL"),
-        Binding("t", "export_txt", "Export TXT"),
-        Binding("e", "toggle_errors_only", "Errors Only"),
-        Binding("a", "enable_all_phases", "All Phases"),
-        Binding("f", "toggle_autoscroll", "Auto-Scroll"),
-        Binding("r", "refresh_devices", "Refresh"),
+        Binding("x", "export_jsonl", "JSONL"),
+        Binding("t", "export_txt", "TXT"),
+        Binding("r", "refresh_devices", "Refresh", show=False),
         Binding("1", "toggle_phase_key('1')", "CTL", show=False),
         Binding("2", "toggle_phase_key('2')", "IN", show=False),
         Binding("3", "toggle_phase_key('3')", "OUT", show=False),
@@ -141,6 +178,7 @@ class UscapApp(App[None]):
         session_factory: Callable[[CaptureConfig], CaptureSession] | None = None,
         device_scanner: Callable[[], list[StorageDevice]] | None = None,
         initial_dev: str | None = None,
+        replay_path: Path | None = None,
         export_dir: Path = Path("/tmp"),
         snaplen: int = 64,
     ) -> None:
@@ -148,6 +186,7 @@ class UscapApp(App[None]):
         self._session_factory = session_factory or CaptureSession
         self._device_scanner = device_scanner or scan_storage_devices
         self._initial_dev = initial_dev
+        self._replay_path = replay_path
         self._export_dir = export_dir
         self._snaplen = snaplen
 
@@ -155,9 +194,13 @@ class UscapApp(App[None]):
         self._selected_dev: str | None = None
         self._session: CaptureSession | None = None
         self._capturing: bool = False
+        self._replay_mode: bool = replay_path is not None
 
+        self._layer_filter: LayerFilter = "ALL"
         self._enabled_phases: set[Phase] = set(Phase)
         self._errors_only: bool = False
+        self._search_query: str = ""
+        self._smart_time: bool = True
         self._autoscroll: bool = True
 
         # Bounded thread-safe pending queue drained strictly on the 75ms timer
@@ -166,6 +209,8 @@ class UscapApp(App[None]):
         self._packets: deque[UnifiedPacket] = deque(maxlen=self.MAX_BUFFER_PACKETS)
         self._packets_by_seq: dict[int, UnifiedPacket] = {}
         self._table_row_keys: deque[str] = deque()
+        self._visible_packets: list[UnifiedPacket] = []
+        self._selected_packet: UnifiedPacket | None = None
 
         self._total_packets = 0
         self._error_count = 0
@@ -179,21 +224,36 @@ class UscapApp(App[None]):
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal(id="control-bar"):
-            yield Select([], prompt="Select USB Mass Storage device...", id="dev-select")
-            yield Button("Refresh", id="btn-refresh")
-            yield Button("Start", id="btn-start", variant="success", disabled=True)
-            yield Button("Clear", id="btn-clear")
-            yield Button("JSONL", id="btn-export-jsonl")
-            yield Button("TXT", id="btn-export-txt")
+            yield Select(
+                [],
+                prompt="Select USB Mass Storage device...",
+                id="dev-select",
+                compact=True,
+            )
+            yield Button("Refresh", id="btn-refresh", compact=True)
+            yield Button("Start", id="btn-start", variant="success", disabled=True, compact=True)
+            yield Button("Clear", id="btn-clear", compact=True)
+            yield Button("JSONL", id="btn-export-jsonl", compact=True)
+            yield Button("TXT", id="btn-export-txt", compact=True)
         with Horizontal(id="phase-bar"):
+            yield Button("ALL", id="btn-layer", variant="warning", compact=True)
             for phase in FILTER_PHASES:
                 yield Button(
                     phase.value,
                     id=f"phase-{phase.name.lower()}",
                     classes="phase-btn",
                     variant="primary",
+                    compact=True,
                 )
-            yield Button("ERR", id="btn-errors-only", classes="phase-btn", variant="default")
+            yield Button(
+                "ERR", id="btn-errors-only", classes="phase-btn", variant="default", compact=True
+            )
+        yield Input(
+            placeholder="Filter packets (desc / hex / tag / ep) — Enter to browse, Esc to clear",
+            id="search-input",
+            compact=True,
+            disabled=True,
+        )
         yield DataTable(id="packet-table", cursor_type="row", zebra_stripes=True)
         with Horizontal(id="inspector"):
             with VerticalScroll(id="hex-pane"):
@@ -206,9 +266,13 @@ class UscapApp(App[None]):
     def on_mount(self) -> None:
         table = self.query_one("#packet-table", DataTable)
         table.add_columns(
-            "Seq", "Device", "Phase", "EP", "Data", "Description", "Time(us)", "Delta(us)"
+            "Seq", "Device", "Phase", "EP", "Tag", "Data", "Description", "Time", "Delta"
         )
-        self._refresh_devices()
+        if self._replay_path is not None:
+            self._load_replay_file(self._replay_path)
+        else:
+            self._refresh_devices()
+        table.focus()
         self._flush_timer = self.set_interval(self.BATCH_INTERVAL_SEC, self._flush_pending_packets)
         self._update_status_bar()
 
@@ -226,6 +290,41 @@ class UscapApp(App[None]):
         """Thread-safe packet ingestion callback (never mutates widgets directly)."""
         with self._pending_lock:
             self._pending.append(pkt)
+
+    def _load_replay_file(self, path: Path) -> None:
+        self._replay_mode = True
+        self._autoscroll = False
+        self.query_one("#dev-select", Select).disabled = True
+        self.query_one("#btn-refresh", Button).disabled = True
+        self._sync_start_button()
+
+        if not path.is_file():
+            self._notice = f"Replay file not found: {path}"
+            return
+
+        fmt = JsonlFormatter()
+        loaded = 0
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    pkt = fmt.parse_line(line)
+                    self._packets.append(pkt)
+                    self._packets_by_seq[pkt.seq] = pkt
+                    self._total_packets += 1
+                    if pkt.is_error:
+                        self._error_count += 1
+                    loaded += 1
+        except Exception as exc:
+            self._notice = f"Failed to load replay file: {exc}"
+            return
+
+        self._rebuild_table()
+        if self._visible_packets:
+            self._update_inspector(self._visible_packets[0])
+        self._notice = f"Loaded {loaded} packets from {path.name} (offline replay)."
 
     def _refresh_devices(self) -> None:
         self._devices = self._device_scanner()
@@ -261,7 +360,11 @@ class UscapApp(App[None]):
 
     def _sync_start_button(self) -> None:
         btn = self.query_one("#btn-start", Button)
-        if self._capturing:
+        if self._replay_mode:
+            btn.label = "Replay"
+            btn.variant = "default"
+            btn.disabled = True
+        elif self._capturing:
             btn.label = "Stop"
             btn.variant = "error"
             btn.disabled = False
@@ -273,35 +376,64 @@ class UscapApp(App[None]):
     def _packet_matches_filter(self, pkt: UnifiedPacket) -> bool:
         if self._errors_only and not pkt.is_error:
             return False
-        return pkt.phase in self._enabled_phases
+        if self._layer_filter != "ALL" and pkt.layer != self._layer_filter:
+            return False
+        if pkt.phase not in self._enabled_phases:
+            return False
+        if self._search_query:
+            needle = self._search_query.lower()
+            haystack = (
+                f"{pkt.desc} {pkt.raw_hex} {pkt.ep or ''} "
+                f"{pkt.tag if pkt.tag is not None else ''} {pkt.phase.value} {pkt.dev}"
+            ).lower()
+            if needle not in haystack:
+                return False
+        return True
 
     def _row_cells(self, pkt: UnifiedPacket) -> tuple[object, ...]:
-        style = ""
-        if pkt.is_error:
-            style = "bold red"
-        elif pkt.phase is Phase.OK:
-            style = "green"
-        elif pkt.phase is Phase.CDB:
-            style = "cyan"
-        elif pkt.phase is Phase.CTL:
-            style = "magenta"
-        elif pkt.phase is Phase.PNP:
-            style = "bold yellow"
-
         data_str = format_hex_grouped(pkt.raw_hex, max_bytes=12, full_len=pkt.full_len)
-        vals = (
-            str(pkt.seq),
+        tag_str = str(pkt.tag) if pkt.tag is not None else "-"
+        time_str = format_duration_us(pkt.rel_us, smart=self._smart_time)
+        delta_str = format_duration_us(pkt.delta_us, smart=self._smart_time)
+
+        # High-contrast red for error rows; calm scannable phase-badge tint for normal rows
+        if pkt.is_error:
+            vals = (
+                str(pkt.seq),
+                pkt.dev,
+                pkt.phase.value,
+                pkt.ep or "-",
+                tag_str,
+                data_str,
+                pkt.desc,
+                time_str,
+                delta_str,
+            )
+            return tuple(Text(v, style="bold red") for v in vals)
+
+        phase_style = ""
+        if pkt.phase is Phase.OK:
+            phase_style = "bold green"
+        elif pkt.phase is Phase.CDB:
+            phase_style = "bold cyan"
+        elif pkt.phase is Phase.CTL:
+            phase_style = "bold magenta"
+        elif pkt.phase is Phase.PNP:
+            phase_style = "bold yellow"
+        elif pkt.phase in (Phase.IN, Phase.OUT):
+            phase_style = "bold blue"
+
+        return (
+            Text(str(pkt.seq), style="dim"),
             pkt.dev,
-            pkt.phase.value,
-            pkt.ep or "-",
+            Text(pkt.phase.value, style=phase_style) if phase_style else pkt.phase.value,
+            Text(pkt.ep or "-", style="dim"),
+            Text(tag_str, style="yellow") if pkt.tag is not None else Text("-", style="dim"),
             data_str,
             pkt.desc,
-            f"{pkt.rel_us:.3f}",
-            f"{pkt.delta_us:.3f}",
+            Text(time_str, style="dim"),
+            Text(delta_str, style="dim"),
         )
-        if style:
-            return tuple(Text(v, style=style) for v in vals)
-        return vals
 
     def _flush_pending_packets(self) -> None:
         """Periodic 75ms batch flush from pending queue into DataTable (Invariant #5)."""
@@ -330,9 +462,12 @@ class UscapApp(App[None]):
                     row_key = str(pkt.seq)
                     table.add_row(*self._row_cells(pkt), key=row_key)
                     self._table_row_keys.append(row_key)
+                    self._visible_packets.append(pkt)
                     added += 1
                     while len(self._table_row_keys) > self.MAX_TABLE_ROWS:
                         old_key = self._table_row_keys.popleft()
+                        if self._visible_packets:
+                            self._visible_packets.pop(0)
                         try:
                             table.remove_row(old_key)
                         except Exception:
@@ -370,7 +505,9 @@ class UscapApp(App[None]):
         table.clear()
         self._table_row_keys.clear()
         matching = [p for p in self._packets if self._packet_matches_filter(p)]
-        for pkt in matching[-self.MAX_TABLE_ROWS :]:
+        window = matching[-self.MAX_TABLE_ROWS :]
+        self._visible_packets = list(window)
+        for pkt in window:
             row_key = str(pkt.seq)
             table.add_row(*self._row_cells(pkt), key=row_key)
             self._table_row_keys.append(row_key)
@@ -378,6 +515,10 @@ class UscapApp(App[None]):
             table.move_cursor(row=table.row_count - 1)
 
     def _update_phase_buttons(self) -> None:
+        layer_btn = self.query_one("#btn-layer", Button)
+        layer_btn.label = self._layer_filter
+        layer_btn.variant = "warning" if self._layer_filter == "ALL" else "primary"
+
         for phase in FILTER_PHASES:
             btn = self.query_one(f"#phase-{phase.name.lower()}", Button)
             if phase in self._enabled_phases:
@@ -392,18 +533,28 @@ class UscapApp(App[None]):
     def _update_status_bar(self) -> None:
         if not self.is_mounted:
             return
-        state = "CAPTURING" if self._capturing else "IDLE"
-        dev = self._selected_dev or "-"
+        if self._replay_mode:
+            state = "REPLAY"
+            target = self._replay_path.name if self._replay_path else "-"
+        else:
+            state = "CAPTURING" if self._capturing else "IDLE"
+            target = self._selected_dev or "-"
         scroll = "ON" if self._autoscroll else "OFF"
-        err_mode = " | ERRORS-ONLY" if self._errors_only else ""
+        unit = "auto" if self._smart_time else "us"
+        err_mode = " | ERR-ONLY" if self._errors_only else ""
+        search_tag = f" | /={self._search_query}" if self._search_query else ""
         bar = self.query_one("#status-bar", Static)
         bar.update(
-            f"[{state}] Dev={dev} | Pkts={self._total_packets} | Err={self._error_count} | "
-            f"Drop={self._dropped_packets} | Rate={self._pkt_rate:.0f} pkt/s | "
-            f"Scroll={scroll}{err_mode} | {self._notice}"
+            Text(
+                f"[{state}] {target} | Layer={self._layer_filter} | Unit={unit} | "
+                f"Pkts={self._total_packets} | Err={self._error_count} | "
+                f"Drop={self._dropped_packets} | {self._pkt_rate:.0f}/s | "
+                f"Follow={scroll}{err_mode}{search_tag} | {self._notice}"
+            )
         )
 
     def _update_inspector(self, pkt: UnifiedPacket | None) -> None:
+        self._selected_packet = pkt
         hex_widget = self.query_one("#hex-inspector", Static)
         detail_widget = self.query_one("#detail-inspector", Static)
         if pkt is None:
@@ -413,25 +564,53 @@ class UscapApp(App[None]):
 
         shown_len = len(pkt.raw_hex.split()) if pkt.raw_hex else 0
         trunc_note = (
-            f" (truncated to {shown_len}B by snaplen)"
+            f" [yellow](truncated to {shown_len}B by snaplen)[/yellow]"
             if pkt.full_len > shown_len and shown_len > 0
             else ""
         )
-        dump = format_hex_ascii_dump(pkt.raw_hex)
-        hex_widget.update(f"Payload ({pkt.full_len}B{trunc_note}):\n{dump}")
+        dump = escape(format_hex_ascii_dump(pkt.raw_hex))
+        hex_widget.update(
+            f"[bold cyan]Payload[/bold cyan] ({pkt.full_len}B){trunc_note}  [dim](y: copy)[/dim]\n"
+            f"{dump}"
+        )
 
-        tag_val = pkt.tag if pkt.tag is not None else "-"
+        tag_val = str(pkt.tag) if pkt.tag is not None else "-"
+        phase_badge = (
+            f"[bold red]{escape(pkt.phase.value)}[/bold red]"
+            if pkt.is_error
+            else f"[bold green]{escape(pkt.phase.value)}[/bold green]"
+        )
+        rel_str = format_duration_us(pkt.rel_us, smart=self._smart_time)
+        delta_str = format_duration_us(pkt.delta_us, smart=self._smart_time)
         lines = [
-            f"Seq      : {pkt.seq}",
-            f"Layer    : {pkt.layer} | Phase: {pkt.phase.value} | Error: {pkt.is_error}",
-            f"Device   : {pkt.dev} | EP: {pkt.ep or '-'} | Tag: {tag_val}",
-            f"Time(us) : {pkt.rel_us:.3f} (Delta: {pkt.delta_us:.3f}, Mono: {pkt.ts_us})",
-            f"Summary  : {pkt.desc}",
+            "[bold cyan]Packet[/bold cyan]",
+            f"  Seq: {pkt.seq} | Layer: {pkt.layer} | Phase: {phase_badge}",
+            f"  Dev: {escape(pkt.dev)} | EP: {escape(pkt.ep or '-')} | Tag: {tag_val}",
+            f"  Summary: [bold]{escape(pkt.desc)}[/bold]",
+            "[bold cyan]Timing[/bold cyan]",
+            f"  Time: {rel_str} | Delta: {delta_str} | Mono: {pkt.ts_us}us",
         ]
-        if pkt.details:
-            lines.append("--- Decoded Fields ---")
-            for k, v in pkt.details.items():
-                lines.append(f"{k:<16}: {v}")
+        if "urb_latency_us" in pkt.details:
+            lines.append(
+                f"  URB Latency: [bold cyan]{escape(pkt.details['urb_latency_us'])} us[/bold cyan]"
+            )
+        if "late_arrival_us" in pkt.details:
+            lag = escape(pkt.details["late_arrival_us"])
+            lines.append(f"  [bold yellow]Late Arrival Lag: {lag} us[/bold yellow]")
+
+        extra_fields = {
+            k: v
+            for k, v in pkt.details.items()
+            if k not in ("urb_latency_us", "late_arrival_us")
+        }
+        if extra_fields:
+            lines.append("[bold cyan]Decoded Fields[/bold cyan]")
+            for k, v in extra_fields.items():
+                val_esc = escape(v)
+                if k in ("bushound_equiv", "sense_key", "asc_desc") and pkt.is_error:
+                    lines.append(f"  {escape(k):<16}: [bold red]{val_esc}[/bold red]")
+                else:
+                    lines.append(f"  {escape(k):<16}: {val_esc}")
         detail_widget.update("\n".join(lines))
 
     # --- Event Handlers & Actions ---
@@ -447,6 +626,19 @@ class UscapApp(App[None]):
         self._sync_start_button()
         self._update_status_bar()
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "search-input":
+            return
+        self._search_query = event.value.strip()
+        self._rebuild_table()
+        self._update_status_bar()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "search-input":
+            return
+        # Keep filter active and move focus back to packet table for browsing
+        self.query_one("#packet-table", DataTable).focus()
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
         if bid == "btn-refresh":
@@ -459,6 +651,8 @@ class UscapApp(App[None]):
             self.action_export_jsonl()
         elif bid == "btn-export-txt":
             self.action_export_txt()
+        elif bid == "btn-layer":
+            self.action_cycle_layer()
         elif bid == "btn-errors-only":
             self.action_toggle_errors_only()
         elif bid.startswith("phase-"):
@@ -487,7 +681,93 @@ class UscapApp(App[None]):
             return
         self._update_inspector(self._packets_by_seq.get(seq))
 
+    def action_open_search(self) -> None:
+        search = self.query_one("#search-input", Input)
+        search.disabled = False
+        search.display = True
+        search.focus()
+
+    def action_close_search(self) -> None:
+        search = self.query_one("#search-input", Input)
+        if not search.display and not self._search_query:
+            return
+        search.value = ""
+        self._search_query = ""
+        search.display = False
+        search.disabled = True
+        self._rebuild_table()
+        self.query_one("#packet-table", DataTable).focus()
+        self._notice = "Search cleared."
+        self._update_status_bar()
+
+    def _jump_error(self, *, direction: int) -> None:
+        table = self.query_one("#packet-table", DataTable)
+        error_rows = [idx for idx, pkt in enumerate(self._visible_packets) if pkt.is_error]
+        if not error_rows:
+            self._notice = "No error packets in current view."
+            self._update_status_bar()
+            return
+
+        cur = table.cursor_row
+        if direction > 0:
+            candidates = [idx for idx in error_rows if idx > cur]
+            target_row = candidates[0] if candidates else error_rows[0]
+        else:
+            candidates = [idx for idx in error_rows if idx < cur]
+            target_row = candidates[-1] if candidates else error_rows[-1]
+
+        table.move_cursor(row=target_row)
+        pkt = self._visible_packets[target_row]
+        self._update_inspector(pkt)
+        self._notice = f"Jumped to error seq={pkt.seq} ({pkt.phase.value})."
+        self._update_status_bar()
+
+    def action_next_error(self) -> None:
+        self._jump_error(direction=1)
+
+    def action_prev_error(self) -> None:
+        self._jump_error(direction=-1)
+
+    def action_cycle_layer(self) -> None:
+        idx = _LAYER_CYCLE.index(self._layer_filter)
+        self._layer_filter = _LAYER_CYCLE[(idx + 1) % len(_LAYER_CYCLE)]
+        self._update_phase_buttons()
+        self._rebuild_table()
+        self._notice = f"Layer filter: {self._layer_filter}"
+        self._update_status_bar()
+
+    def action_toggle_time_unit(self) -> None:
+        self._smart_time = not self._smart_time
+        self._rebuild_table()
+        if self._selected_packet is not None:
+            self._update_inspector(self._selected_packet)
+        self._notice = "Time unit: auto (us/ms/s)" if self._smart_time else "Time unit: raw us"
+        self._update_status_bar()
+
+    def action_toggle_inspector(self) -> None:
+        inspector = self.query_one("#inspector")
+        inspector.display = not inspector.display
+        self._notice = "Inspector shown." if inspector.display else "Inspector collapsed."
+        self._update_status_bar()
+
+    def action_copy_hex(self) -> None:
+        pkt = self._selected_packet
+        if pkt is None:
+            table = self.query_one("#packet-table", DataTable)
+            if 0 <= table.cursor_row < len(self._visible_packets):
+                pkt = self._visible_packets[table.cursor_row]
+        if pkt is None:
+            self._notice = "No packet selected to copy."
+            self._update_status_bar()
+            return
+        text = pkt.raw_hex or pkt.desc
+        self.copy_to_clipboard(text)
+        self._notice = f"Copied seq={pkt.seq} hex to clipboard ({len(text)} chars)."
+        self._update_status_bar()
+
     def action_refresh_devices(self) -> None:
+        if self._replay_mode:
+            return
         if self._capturing:
             self._notice = "Stop capture before refreshing devices."
             self._update_status_bar()
@@ -495,6 +775,11 @@ class UscapApp(App[None]):
         self._refresh_devices()
 
     def action_toggle_capture(self) -> None:
+        if self._replay_mode:
+            self._notice = "Offline replay mode — live capture is disabled."
+            self._update_status_bar()
+            return
+
         if self._capturing:
             if self._session is not None:
                 stats = self._session.stop()
@@ -533,6 +818,7 @@ class UscapApp(App[None]):
         self._packets.clear()
         self._packets_by_seq.clear()
         self._table_row_keys.clear()
+        self._visible_packets.clear()
         self._total_packets = 0
         self._error_count = 0
         self.query_one("#packet-table", DataTable).clear()
@@ -573,11 +859,12 @@ class UscapApp(App[None]):
         self._update_status_bar()
 
     def action_enable_all_phases(self) -> None:
+        self._layer_filter = "ALL"
         self._enabled_phases = set(Phase)
         self._errors_only = False
         self._update_phase_buttons()
         self._rebuild_table()
-        self._notice = "All phases enabled."
+        self._notice = "All layers & phases enabled."
         self._update_status_bar()
 
     def action_toggle_autoscroll(self) -> None:
@@ -599,6 +886,10 @@ class UscapApp(App[None]):
         self._update_status_bar()
 
 
-def run_tui(dev: str | None = None, snaplen: int = 64) -> None:
-    """Launch the interactive Textual TUI."""
-    UscapApp(initial_dev=dev, snaplen=snaplen).run()
+def run_tui(
+    dev: str | None = None,
+    snaplen: int = 64,
+    open_path: Path | None = None,
+) -> None:
+    """Launch the interactive Textual TUI (live capture or offline .jsonl replay)."""
+    UscapApp(initial_dev=dev, snaplen=snaplen, replay_path=open_path).run()

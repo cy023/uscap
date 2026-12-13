@@ -281,16 +281,24 @@ def tui_command(
         "-d",
         help="Optional initial USB Mass Storage device selector to pre-select in the TUI.",
     ),
+    open_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--open",
+            "-o",
+            help="Open an existing .jsonl capture file for offline TUI replay (no root required).",
+        ),
+    ] = None,
     snaplen: int = typer.Option(
         64,
         "--snaplen",
         help="Maximum Bulk/Isoc data payload bytes to retain (headers are never truncated).",
     ),
 ) -> None:
-    """Launch the interactive Textual terminal monitor."""
+    """Launch the interactive Textual terminal monitor (live capture or offline .jsonl replay)."""
     from uscap.tui import run_tui
 
-    run_tui(dev=dev, snaplen=snaplen)
+    run_tui(dev=dev, snaplen=snaplen, open_path=open_file)
 
 
 @app.command("mcp")

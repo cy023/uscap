@@ -57,7 +57,7 @@ tests/
   ```
   `usbmon_mono_us = (pkt.ts_sec * 1_000_000 + pkt.ts_usec) + offset_us`。
 - 每 5 秒重測一次偏移，僅在偵測到 NTP 步進（偏移變化 `> 500 µs`）時平滑更新，避免微小量測雜訊引入抖動。
-- **跨執行緒重排視窗**：`MonotonicMerger` 以最小堆積（`heapq`）暫存事件 `reorder_window_ms = 5.0`（可設定），依 `ts_us` 排序後才賦予單調遞增 `seq`、計算 `rel_us = float(ts_us - first_ts_us)` 與 `delta_us = float(ts_us - prev_ts_us)`；結束擷取時完整 flush 堆積內剩餘封包。
+- **跨執行緒重排視窗**：`MonotonicMerger` 以最小堆積（`heapq`）暫存事件 `reorder_window_ms = 25.0`（可設定），依 `ts_us` 排序後搭配單調高水位護欄（避免遲到封包造成負 `delta_us`，並於 `details["late_arrival_us"]` 保留實際遲到微秒數）賦予單調遞增 `seq`、計算 `rel_us` 與 `delta_us`；結束擷取時完整 flush 堆積內剩餘封包。
 
 ### 2. `usbmon` Binary 封包解構與 `snaplen` 保護
 - 明確以 `struct.Struct("<QBBBBHbbqiiII8siiII")`（64 bytes，對齊 Linux 64-bit `struct usbmon_packet`）解析 binary 事件。
@@ -113,7 +113,7 @@ class CaptureConfig:
     phases: set[Phase] | None = None    # None 表示全部 Phase
     snaplen: int = 64
     max_buffer: int = 50_000
-    reorder_window_ms: float = 5.0
+    reorder_window_ms: float = 25.0
     jsonl_path: Path | None = None      # 若指定，一律以 0600 權限建立
     enable_pnp: bool = True
     trace_dir: Path | None = None

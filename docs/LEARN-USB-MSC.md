@@ -168,7 +168,7 @@ UASP 解決了 BOT 一次只能跑一筆指令的瓶頸，透過 **4 條獨立 B
 ## 5. Linux 雙層抓包原理與 Bus Hound 實戰對照
 
 ### 關鍵實作原理（為什麼 `uscap` 這樣設計）
-1. **跨時鐘校準（`ClockCalibrator`）**：Linux `usbmon` 核心 `mon_bin.c` 使用 `ktime_get_real_ts64()`（`CLOCK_REALTIME`），而 `ftrace`（`trace_clock=mono`）使用 `CLOCK_MONOTONIC`。`uscap` 以成對 `(mono_before + mono_after) // 2 - realtime` 取樣校準微秒偏移（NTP 步進超過 `500 µs` 才平滑更新），再透過 `5 ms` min-heap 重排視窗解決跨執行緒到達抖動。
+1. **跨時鐘校準（`ClockCalibrator`）**：Linux `usbmon` 核心 `mon_bin.c` 使用 `ktime_get_real_ts64()`（`CLOCK_REALTIME`），而 `ftrace`（`trace_clock=mono`）使用 `CLOCK_MONOTONIC`。`uscap` 以成對 `(mono_before + mono_after) // 2 - realtime` 取樣校準微秒偏移（NTP 步進超過 `500 µs` 才平滑更新），再透過 `25 ms` min-heap 重排視窗與單調高水位護欄解決跨執行緒到達抖動。
 2. **S+C 單列合併**：`usbmon` 每筆 URB 會產生 Submit (`S`) 與 Complete (`C`) 兩筆紀錄（OUT 資料在 `S`、IN 資料與錯誤碼在 `C`）。`uscap` 將其合併為 Bus Hound 風格單列並把往返耗時記為 `urb_latency_us`；停止抓包時把未完成的孤兒 `S` flush 為 `[PENDING]`，避免漏看卡死請求。
 3. **隔離 `tracefs` instance + `flock`**：`/sys/kernel/tracing/instances/uscap` 不污染全域追蹤器；`fcntl.flock` 避免多進程搶讀破壞性的 `trace_pipe`；`start()` 清空舊緩衝並設 `tracing_on=1`，`stop()` 設回 `0`。
 

@@ -17,3 +17,8 @@ htmlcov/
 # Local captures & temp exports
 *.jsonl
 uscap_*.txt
+
+# Local agent / tool working directories
+.norn/
+tasks/
+

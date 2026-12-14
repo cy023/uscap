@@ -137,7 +137,7 @@ class MonotonicMerger:
 
     def _emit(self, ev: RawEvent) -> UnifiedPacket:
         self._seq += 1
-        details = dict(ev.details)
+        details = ev.details
         if self._first_ts_us is None or self._high_water_ts_us is None:
             self._first_ts_us = ev.ts_us
             self._high_water_ts_us = ev.ts_us
@@ -346,6 +346,7 @@ class UsbmonDecoder:
         self._bot_tag: int | None = None
         self._bot_opcode: int | None = None
         self._bot_lun: int | None = None
+        self._recal_counter: int = 0
 
     def _slice_payload(self, data: bytes) -> bytes:
         if self.snaplen is None:
@@ -361,7 +362,9 @@ class UsbmonDecoder:
         if hdr.busnum != self.bus or hdr.devnum != self.addr:
             return []
 
-        self.calibrator.maybe_recalibrate()
+        self._recal_counter += 1
+        if (self._recal_counter & 0x3F) == 0:
+            self.calibrator.maybe_recalibrate()
         ts_us = self.calibrator.usbmon_to_mono_us(hdr.ts_sec, hdr.ts_usec)
         ev_char = chr(hdr.ev_type)
         key = (hdr.urb_id, hdr.epnum)
@@ -897,9 +900,17 @@ class UsbmonKernelReader:
         on_event: Callable[[RawEvent], None],
     ) -> None:
         assert self._fd is not None and self._mm is not None
-        vec_len = 64
+        vec_len = 256
         offvec = (ctypes.c_uint32 * vec_len)()
         nflush = 0
+        hdr_size = USBMON_HEADER_STRUCT.size
+        unpack_from = USBMON_HEADER_STRUCT.unpack_from
+        target_bus = self.decoder.bus
+        target_addr = self.decoder.addr
+        mm = self._mm
+        ring_size = self._ring_size
+        fetch_cap = self.fetch_cap_bytes
+        feed = self.decoder.feed_header_and_data
         while not stop_event.is_set():
             ready, _, _ = select.select([self._fd], [], [], 0.05)
             if not ready:
@@ -913,16 +924,21 @@ class UsbmonKernelReader:
             nflush = count
             for idx in range(count):
                 off = int(offvec[idx])
-                if off + USBMON_HEADER_STRUCT.size > self._ring_size:
+                if off + hdr_size > ring_size:
                     continue
-                hdr_bytes = self._mm[off : off + USBMON_HEADER_STRUCT.size]
-                fields = USBMON_HEADER_STRUCT.unpack_from(hdr_bytes, 0)
+                fields = unpack_from(mm, off)
+                # Filter non-target bus/device BEFORE copying payload out of mmap
+                if fields[5] != target_bus or fields[4] != target_addr:
+                    continue
                 hdr = UsbmonHeader(*fields)
-                data_start = off + USBMON_HEADER_STRUCT.size
-                cap_len = min(hdr.len_cap, self.fetch_cap_bytes)
-                data_end = min(self._ring_size, data_start + cap_len)
-                payload = self._mm[data_start:data_end]
-                for ev in self.decoder.feed_header_and_data(hdr, payload):
+                if hdr.len_cap > 0:
+                    data_start = off + hdr_size
+                    cap_len = min(hdr.len_cap, fetch_cap)
+                    data_end = min(ring_size, data_start + cap_len)
+                    payload = mm[data_start:data_end]
+                else:
+                    payload = b""
+                for ev in feed(hdr, payload):
                     on_event(ev)
 
     def _run_getx_loop(
@@ -1013,6 +1029,8 @@ class FtraceScsiParser:
         self.target_lun = target_lun
 
     def parse_line(self, line: str) -> list[RawEvent]:
+        if "scsi_" not in line:
+            return []
         m = _TRACE_LINE_RE.match(line.strip())
         if not m:
             return []
@@ -1057,7 +1075,13 @@ class FtraceScsiParser:
 
         raw_match = _RAW_CDB_RE.search(body)
         raw_cdb_hex = raw_match.group(1).strip().lower() if raw_match else ""
-        cdb_bytes = parse_hex_bytes(raw_cdb_hex) if raw_cdb_hex else b""
+        if raw_cdb_hex:
+            try:
+                cdb_bytes = bytes.fromhex(raw_cdb_hex)
+            except ValueError:
+                cdb_bytes = parse_hex_bytes(raw_cdb_hex)
+        else:
+            cdb_bytes = b""
 
         if event_name == "scsi_dispatch_cmd_start":
             cdb_info = decode_cdb(cdb_bytes)
@@ -1283,10 +1307,11 @@ class FtraceScsiReader:
             if not chunk:
                 time.sleep(0.01)
                 continue
-            buf += chunk.decode("utf-8", errors="replace")
-            while "\n" in buf:
-                line, buf = buf.split("\n", 1)
-                for ev in self.parser.parse_line(line):
+            lines = (buf + chunk.decode("utf-8", errors="replace")).split("\n")
+            buf = lines.pop()
+            parse_line = self.parser.parse_line
+            for line in lines:
+                for ev in parse_line(line):
                     on_event(ev)
 
     def close(self) -> None:
@@ -1490,7 +1515,7 @@ def open_secure_file(path: Path) -> IO[str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.chmod(path, 0o600)
-    return os.fdopen(fd, "w", encoding="utf-8")
+    return os.fdopen(fd, "w", buffering=65536, encoding="utf-8")
 
 
 class CaptureSession:
@@ -1535,6 +1560,8 @@ class CaptureSession:
 
         self._flock_fh: IO[str] | None = None
         self._jsonl_fh: IO[str] | None = None
+        self._jsonl_dirty: bool = False
+        self._last_jsonl_flush_ns: int = 0
         self._jsonl_fmt = JsonlFormatter()
 
         self._usb_worker: _UsbWorkerProto | None = None
@@ -1779,6 +1806,15 @@ class CaptureSession:
             now_us = self._calibrator.now_mono_us()
             with self._lock:
                 emitted = self._merger.drain_ready(now_us)
+                if self._jsonl_dirty and self._jsonl_fh is not None:
+                    now_ns = time.monotonic_ns()
+                    if now_ns - self._last_jsonl_flush_ns >= 250_000_000:
+                        try:
+                            self._jsonl_fh.flush()
+                        except OSError:
+                            pass
+                        self._jsonl_dirty = False
+                        self._last_jsonl_flush_ns = now_ns
             for pkt in emitted:
                 self._dispatch_packet(pkt)
 
@@ -1786,17 +1822,18 @@ class CaptureSession:
         if self.config.phases is not None and pkt.phase not in self.config.phases:
             return
         with self._lock:
-            if len(self._buffer) == self._buffer.maxlen and self._buffer:
-                self._buffer_bytes -= _packet_mem_bytes(self._buffer[0])
-            self._buffer.append(pkt)
-            self._buffer_bytes += _packet_mem_bytes(pkt)
-            while (
-                self.config.max_buffer_bytes > 0
-                and self._buffer_bytes > self.config.max_buffer_bytes
-                and len(self._buffer) > 1
-            ):
-                evicted = self._buffer.popleft()
-                self._buffer_bytes -= _packet_mem_bytes(evicted)
+            if self._buffer.maxlen != 0:
+                if len(self._buffer) == self._buffer.maxlen and self._buffer:
+                    self._buffer_bytes -= _packet_mem_bytes(self._buffer[0])
+                self._buffer.append(pkt)
+                self._buffer_bytes += _packet_mem_bytes(pkt)
+                while (
+                    self.config.max_buffer_bytes > 0
+                    and self._buffer_bytes > self.config.max_buffer_bytes
+                    and len(self._buffer) > 1
+                ):
+                    evicted = self._buffer.popleft()
+                    self._buffer_bytes -= _packet_mem_bytes(evicted)
             self._total_packets += 1
             self._phase_counts[pkt.phase.value] += 1
             if pkt.is_error:
@@ -1812,7 +1849,7 @@ class CaptureSession:
                     )
             if self._jsonl_fh is not None:
                 self._jsonl_fh.write(self._jsonl_fmt.format_packet(pkt) + "\n")
-                self._jsonl_fh.flush()
+                self._jsonl_dirty = True
             subs = list(self._subscribers)
 
         for cb in subs:

@@ -113,6 +113,8 @@ class UscapApp(App[None]):
     OVERFLOW_REBUILD_INTERVAL_SEC: float = 0.25
     INSPECTOR_DEBOUNCE_SEC: float = 0.08
     INSPECTOR_IDLE_GAP_SEC: float = 0.20
+    SEARCH_DEBOUNCE_SEC: float = 0.12
+    ASYNC_EXPORT_THRESHOLD: int = 2_000
     MAX_TABLE_ROWS: int = 5_000
     MAX_BUFFER_PACKETS: int = 50_000
     MAX_BUFFER_BYTES: int = 128 * 1024 * 1024
@@ -316,6 +318,9 @@ class UscapApp(App[None]):
         self._enabled_phases: set[Phase] = set(Phase)
         self._errors_only: bool = False
         self._search_query: str = ""
+        self._search_needle: str = ""
+        self._search_timer: object | None = None
+        self._last_search_input_at: float = 0.0
         self._smart_time: bool = True
         self._autoscroll: bool = True
 
@@ -422,6 +427,12 @@ class UscapApp(App[None]):
             except Exception:
                 pass
             self._inspector_timer = None
+        if self._search_timer is not None:
+            try:
+                self._search_timer.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._search_timer = None
         if self._session is not None:
             try:
                 self._session.stop()
@@ -558,12 +569,16 @@ class UscapApp(App[None]):
             return False
         if pkt.phase not in self._enabled_phases:
             return False
-        if self._search_query:
-            needle = self._search_query.lower()
+        if self._search_needle:
+            needle = self._search_needle
+            if needle in pkt.desc.lower():
+                return True
             hex_prefix = pkt.raw_hex[: self.SEARCH_HEX_PREFIX_BYTES * 3]
+            if needle in hex_prefix:
+                return True
             haystack = (
-                f"{pkt.desc} {hex_prefix} {pkt.ep or ''} "
-                f"{pkt.tag if pkt.tag is not None else ''} {pkt.phase.value} {pkt.dev}"
+                f"{pkt.ep or ''} {pkt.tag if pkt.tag is not None else ''} "
+                f"{pkt.phase.value} {pkt.dev}"
             ).lower()
             if needle not in haystack:
                 return False
@@ -970,16 +985,45 @@ class UscapApp(App[None]):
         self._sync_start_button()
         self._update_status_bar()
 
+    def _apply_search_filter(self) -> None:
+        self._search_timer = None
+        if not self.is_mounted:
+            return
+        self._rebuild_table()
+        self._update_status_bar()
+
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "search-input":
             return
         self._search_query = event.value.strip()
-        self._rebuild_table()
-        self._update_status_bar()
+        self._search_needle = self._search_query.lower()
+        now = time.monotonic()
+        gap = now - self._last_search_input_at
+        self._last_search_input_at = now
+
+        if self._search_timer is not None:
+            try:
+                self._search_timer.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._search_timer = None
+
+        if len(self._packets) < 500 or gap >= self.INSPECTOR_IDLE_GAP_SEC:
+            self._apply_search_filter()
+        else:
+            self._search_timer = self.set_timer(
+                self.SEARCH_DEBOUNCE_SEC, self._apply_search_filter
+            )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id != "search-input":
             return
+        if self._search_timer is not None:
+            try:
+                self._search_timer.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._apply_search_filter()
         # Keep filter active and move focus back to packet table for browsing
         self.query_one("#packet-table", DataTable).focus()
 
@@ -1053,6 +1097,13 @@ class UscapApp(App[None]):
             return
         search.value = ""
         self._search_query = ""
+        self._search_needle = ""
+        if self._search_timer is not None:
+            try:
+                self._search_timer.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._search_timer = None
         search.display = False
         search.disabled = True
         self._rebuild_table()
@@ -1180,7 +1231,9 @@ class UscapApp(App[None]):
             self._update_status_bar()
             return
 
-        cfg = CaptureConfig(dev=self._selected_dev, snaplen=self._snaplen)
+        # TUI maintains its own 128 MB ring buffer, so CaptureSession doesn't need
+        # a duplicate packet buffer (pressing Clear in TUI immediately frees memory).
+        cfg = CaptureConfig(dev=self._selected_dev, snaplen=self._snaplen, max_buffer=0)
         session = self._session_factory(cfg)
         session.subscribe(self.enqueue_packet)
         try:
@@ -1218,30 +1271,74 @@ class UscapApp(App[None]):
     def _filtered_packets(self) -> list[UnifiedPacket]:
         return [p for p in self._packets if self._packet_matches_filter(p)]
 
+    def _finish_export(self, out_path: Path, count: int, error: str | None = None) -> None:
+        if not self.is_mounted:
+            return
+        if error is not None:
+            self._notice = f"Export failed: {error}"
+            self.notify(self._notice, severity="error", timeout=3.0)
+        else:
+            self.last_export_path = out_path
+            self._notice = f"Exported {count} pkts -> {out_path} (0600)"
+            self.notify(f"Exported {count} pkts -> {out_path.name}", timeout=2.5)
+        self._update_status_bar()
+
+    def _run_export(
+        self,
+        out_path: Path,
+        packets: list[UnifiedPacket],
+        writer: Callable[[Path, list[UnifiedPacket]], None],
+    ) -> None:
+        if len(packets) <= self.ASYNC_EXPORT_THRESHOLD:
+            try:
+                writer(out_path, packets)
+            except Exception as exc:
+                self._finish_export(out_path, 0, error=str(exc))
+                return
+            self._finish_export(out_path, len(packets))
+            return
+
+        self._notice = f"Exporting {len(packets)} pkts -> {out_path.name}..."
+        self.notify(self._notice, timeout=1.5)
+        self._update_status_bar()
+
+        def _worker() -> None:
+            err: str | None = None
+            try:
+                writer(out_path, packets)
+            except Exception as exc:
+                err = str(exc)
+            try:
+                self.call_from_thread(self._finish_export, out_path, len(packets), err)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="uscap-tui-export", daemon=True).start()
+
     def action_export_jsonl(self) -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = self._export_dir / f"uscap_tui_{ts}.jsonl"
-        fmt = JsonlFormatter()
         packets = self._filtered_packets()
-        with open_secure_file(out_path) as fh:
-            for pkt in packets:
-                fh.write(fmt.format_packet(pkt) + "\n")
-        self.last_export_path = out_path
-        self._notice = f"Exported {len(packets)} pkts -> {out_path} (0600)"
-        self.notify(f"Exported {len(packets)} pkts -> {out_path.name}", timeout=2.5)
-        self._update_status_bar()
+
+        def _write(path: Path, pkts: list[UnifiedPacket]) -> None:
+            fmt = JsonlFormatter()
+            with open_secure_file(path) as fh:
+                for pkt in pkts:
+                    fh.write(fmt.format_packet(pkt) + "\n")
+
+        self._run_export(out_path, packets, _write)
 
     def action_export_txt(self) -> None:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = self._export_dir / f"uscap_tui_{ts}.txt"
-        fmt = TableFormatter(wide=True)
         packets = self._filtered_packets()
-        with open_secure_file(out_path) as fh:
-            fh.write(fmt.format_table(packets) + "\n")
-        self.last_export_path = out_path
-        self._notice = f"Exported {len(packets)} pkts -> {out_path} (0600)"
-        self.notify(f"Exported {len(packets)} pkts -> {out_path.name}", timeout=2.5)
-        self._update_status_bar()
+
+        def _write(path: Path, pkts: list[UnifiedPacket]) -> None:
+            fmt = TableFormatter(wide=True)
+            with open_secure_file(path) as fh:
+                fh.write(fmt.format_table(pkts) + "\n")
+
+        self._run_export(out_path, packets, _write)
 
     def action_toggle_errors_only(self) -> None:
         self._errors_only = not self._errors_only

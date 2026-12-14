@@ -807,5 +807,57 @@ async def test_tui_debounces_inspector_during_rapid_scroll_and_dedups_status_bar
         assert inspector_renders <= 2
 
 
+async def test_tui_async_export_and_zero_duplicate_session_buffer(tmp_path: Path) -> None:
+    sessions: list[_MockSession] = []
+
+    def factory(cfg: CaptureConfig) -> _MockSession:
+        sess = _MockSession(cfg)
+        sessions.append(sess)
+        return sess
+
+    app = UscapApp(
+        session_factory=factory,  # type: ignore[arg-type]
+        device_scanner=lambda: [_mock_device()],
+        initial_dev="1.12",
+        export_dir=tmp_path,
+    )
+    app.ASYNC_EXPORT_THRESHOLD = 5
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        # CaptureSession uses max_buffer=0 so TUI Clear immediately frees memory
+        assert sessions[0].config.max_buffer == 0
+
+        for i in range(1, 11):
+            sessions[0].emit(
+                UnifiedPacket(
+                    seq=i,
+                    ts_us=i * 100,
+                    rel_us=float(i * 100),
+                    delta_us=100.0,
+                    layer="USB",
+                    dev="1.12",
+                    ep="EP1 IN",
+                    phase=Phase.IN,
+                    raw_hex="aa bb cc dd",
+                    full_len=4,
+                    desc=f"IN #{i}",
+                )
+            )
+        await asyncio.sleep(0.12)
+        await pilot.pause()
+
+        # Exceeds ASYNC_EXPORT_THRESHOLD (5) -> writes on background thread cleanly
+        await pilot.press("x")
+        await asyncio.sleep(0.15)
+        await pilot.pause()
+        assert app.last_export_path is not None
+        assert app.last_export_path.is_file()
+        assert len(app.last_export_path.read_text(encoding="utf-8").splitlines()) == 10
+
+
+
 
 

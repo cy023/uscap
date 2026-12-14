@@ -740,4 +740,72 @@ async def test_tui_full_payload_inspector_preview_toggle_and_byte_budget(
         assert copied == [big_hex]
 
 
+async def test_tui_debounces_inspector_during_rapid_scroll_and_dedups_status_bar(
+    tmp_path: Path,
+) -> None:
+    app = UscapApp(device_scanner=lambda: [], export_dir=tmp_path)
+    inspector_renders = 0
+    orig_update = app._update_inspector
+
+    def _counted_update(pkt: UnifiedPacket | None) -> None:
+        nonlocal inspector_renders
+        inspector_renders += 1
+        orig_update(pkt)
+
+    app._update_inspector = _counted_update  # type: ignore[method-assign]
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        for i in range(1, 51):
+            app.enqueue_packet(
+                UnifiedPacket(
+                    seq=i,
+                    ts_us=i * 100,
+                    rel_us=float(i * 100),
+                    delta_us=100.0,
+                    layer="USB",
+                    dev="1.12",
+                    ep="EP1 IN",
+                    phase=Phase.IN,
+                    raw_hex="aa bb cc dd",
+                    full_len=4,
+                    desc=f"IN #{i}",
+                )
+            )
+        app._flush_pending_packets()
+        await pilot.pause()
+
+        # Verify status bar deduplication skips redundant bar.update() when unchanged
+        bar = app.query_one("#status-bar", Static)
+        bar_updates = 0
+        orig_bar_update = bar.update
+
+        def _counted_bar(content: object) -> None:
+            nonlocal bar_updates
+            bar_updates += 1
+            orig_bar_update(content)  # type: ignore[arg-type]
+
+        bar.update = _counted_bar  # type: ignore[method-assign]
+        app._update_status_bar()
+        app._update_status_bar()
+        assert bar_updates == 0
+
+        # Rapid cursor moves at ~25ms intervals coalesce into <= 1 render during scroll
+        # and settle on the exact final row after debounce window
+        inspector_renders = 0
+        table = app.query_one("#packet-table", DataTable)
+        for _ in range(10):
+            table.action_cursor_up()
+            await asyncio.sleep(0.02)
+        renders_during_scroll = inspector_renders
+        assert renders_during_scroll <= 1
+
+        await asyncio.sleep(0.14)
+        await pilot.pause()
+        assert app._selected_packet is not None
+        assert app._selected_packet.seq == 40
+        assert inspector_renders <= 2
+
+
+
 

@@ -10,7 +10,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from rich.markup import escape
 from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
@@ -112,6 +111,8 @@ class UscapApp(App[None]):
     TITLE = "uscap — USB + SCSI Dual-Layer Capture"
     BATCH_INTERVAL_SEC: float = 0.075
     OVERFLOW_REBUILD_INTERVAL_SEC: float = 0.25
+    INSPECTOR_DEBOUNCE_SEC: float = 0.08
+    INSPECTOR_IDLE_GAP_SEC: float = 0.20
     MAX_TABLE_ROWS: int = 5_000
     MAX_BUFFER_PACKETS: int = 50_000
     MAX_BUFFER_BYTES: int = 128 * 1024 * 1024
@@ -241,6 +242,9 @@ class UscapApp(App[None]):
     #hex-pane {
         border-right: solid $secondary;
     }
+    #hex-inspector {
+        width: auto;
+    }
     #status-bar {
         height: 1;
         padding: 0 1;
@@ -291,6 +295,9 @@ class UscapApp(App[None]):
         snaplen: int | None = None,
     ) -> None:
         super().__init__()
+        # Disable 60fps scroll/transition animation timers and tune wheel speed for large tables
+        self.animation_level = "none"
+        self.scroll_sensitivity_y = 5.0
         self._session_factory = session_factory or CaptureSession
         self._device_scanner = device_scanner or scan_storage_devices
         self._initial_dev = initial_dev
@@ -327,6 +334,10 @@ class UscapApp(App[None]):
         self._skip_scroll_check: bool = False
         self._inspector_full_hex: bool = False
         self._selected_packet: UnifiedPacket | None = None
+        self._pending_inspector_pkt: UnifiedPacket | None = None
+        self._inspector_timer: object | None = None
+        self._last_highlight_at: float = 0.0
+        self._last_status_text: str = ""
 
         self._total_packets = 0
         self._error_count = 0
@@ -373,9 +384,17 @@ class UscapApp(App[None]):
         yield _PacketTable(id="packet-table", cursor_type="row", zebra_stripes=True)
         with Horizontal(id="inspector"):
             with VerticalScroll(id="hex-pane"):
-                yield Static("Select a packet row to inspect Hex + ASCII dump.", id="hex-inspector")
+                yield Static(
+                    "Select a packet row to inspect Hex + ASCII dump.",
+                    id="hex-inspector",
+                    markup=False,
+                )
             with VerticalScroll(id="detail-pane"):
-                yield Static("Decoded protocol fields will appear here.", id="detail-inspector")
+                yield Static(
+                    "Decoded protocol fields will appear here.",
+                    id="detail-inspector",
+                    markup=False,
+                )
         yield Static("", id="status-bar")
         yield Footer()
 
@@ -397,6 +416,12 @@ class UscapApp(App[None]):
     def on_unmount(self) -> None:
         if hasattr(self, "_flush_timer") and self._flush_timer is not None:
             self._flush_timer.stop()
+        if self._inspector_timer is not None:
+            try:
+                self._inspector_timer.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            self._inspector_timer = None
         if self._session is not None:
             try:
                 self._session.stop()
@@ -578,15 +603,15 @@ class UscapApp(App[None]):
             phase_style = "bold blue"
 
         return (
-            Text(str(pkt.seq), style="dim"),
+            str(pkt.seq),
             pkt.dev,
             Text(pkt.phase.value, style=phase_style) if phase_style else pkt.phase.value,
-            Text(pkt.ep or "-", style="dim"),
-            Text(tag_str, style="yellow") if pkt.tag is not None else Text("-", style="dim"),
+            pkt.ep or "-",
+            tag_str,
             data_str,
             pkt.desc,
-            Text(time_str, style="dim"),
-            Text(delta_str, style="dim"),
+            time_str,
+            delta_str,
         )
 
     def _render_latest_window(self, table: DataTable) -> None:
@@ -810,15 +835,51 @@ class UscapApp(App[None]):
         unit = "auto" if self._smart_time else "us"
         err_mode = " | ERR-ONLY" if self._errors_only else ""
         search_tag = f" | /={self._search_query}" if self._search_query else ""
-        bar = self.query_one("#status-bar", Static)
-        bar.update(
-            Text(
-                f"[{state}] {target} | Layer={self._layer_filter} | Unit={unit} | "
-                f"Pkts={self._total_packets} | Err={self._error_count} | "
-                f"Drop={self._dropped_packets} | {self._pkt_rate:.0f}/s | "
-                f"Follow={scroll}{deferred_tag}{err_mode}{search_tag} | {self._notice}"
-            )
+        status_str = (
+            f"[{state}] {target} | Layer={self._layer_filter} | Unit={unit} | "
+            f"Pkts={self._total_packets} | Err={self._error_count} | "
+            f"Drop={self._dropped_packets} | {self._pkt_rate:.0f}/s | "
+            f"Follow={scroll}{deferred_tag}{err_mode}{search_tag} | {self._notice}"
         )
+        if status_str == self._last_status_text:
+            return
+        self._last_status_text = status_str
+        bar = self.query_one("#status-bar", Static)
+        bar.update(Text(status_str))
+
+    def _schedule_inspector_update(self, pkt: UnifiedPacket | None) -> None:
+        """Instant on idle single move; pure trailing debounce during sustained scrolling."""
+        if pkt is not self._selected_packet:
+            self._inspector_full_hex = False
+        self._selected_packet = pkt
+        self._pending_inspector_pkt = pkt
+
+        now = time.monotonic()
+        gap = now - self._last_highlight_at
+        self._last_highlight_at = now
+
+        inspector = self.query_one("#inspector")
+        if not inspector.display:
+            return
+
+        if gap >= self.INSPECTOR_IDLE_GAP_SEC and self._inspector_timer is None:
+            self._update_inspector(pkt)
+            return
+
+        if self._inspector_timer is not None:
+            try:
+                self._inspector_timer.stop()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        self._inspector_timer = self.set_timer(
+            self.INSPECTOR_DEBOUNCE_SEC, self._flush_deferred_inspector
+        )
+
+    def _flush_deferred_inspector(self) -> None:
+        self._inspector_timer = None
+        if not self.is_mounted or not self.query_one("#inspector").display:
+            return
+        self._update_inspector(self._pending_inspector_pkt)
 
     def _update_inspector(self, pkt: UnifiedPacket | None) -> None:
         if pkt is not self._selected_packet:
@@ -836,50 +897,48 @@ class UscapApp(App[None]):
         is_preview = (
             shown_len > self.INSPECTOR_PREVIEW_BYTES and not self._inspector_full_hex
         )
-        notes: list[str] = []
+
+        hex_text = Text(no_wrap=True)
+        hex_text.append("Payload", style="bold cyan")
+        hex_text.append(f" ({pkt.full_len}B)")
         if pkt.full_len > shown_len and shown_len > 0:
-            notes.append(f"[yellow](captured {shown_len}B/{pkt.full_len}B)[/yellow]")
+            hex_text.append(f" (captured {shown_len}B/{pkt.full_len}B)", style="yellow")
         if is_preview:
-            notes.append(
-                f"[yellow](preview {self.INSPECTOR_PREVIEW_BYTES}B/{shown_len}B — v: full)[/yellow]"
+            hex_text.append(
+                f" (preview {self.INSPECTOR_PREVIEW_BYTES}B/{shown_len}B — v: full)",
+                style="yellow",
             )
-            dump = escape(
-                format_hex_ascii_dump(pkt.raw_hex, max_bytes=self.INSPECTOR_PREVIEW_BYTES)
-            )
+            dump = format_hex_ascii_dump(pkt.raw_hex, max_bytes=self.INSPECTOR_PREVIEW_BYTES)
         else:
             if shown_len > self.INSPECTOR_PREVIEW_BYTES:
-                notes.append("[green](full — v: preview)[/green]")
-            dump = escape(format_hex_ascii_dump(pkt.raw_hex))
-
-        note_str = f" {' '.join(notes)}" if notes else ""
-        hex_widget.update(
-            f"[bold cyan]Payload[/bold cyan] ({pkt.full_len}B){note_str}  [dim](y: copy)[/dim]\n"
-            f"{dump}"
-        )
+                hex_text.append(" (full — v: preview)", style="green")
+            dump = format_hex_ascii_dump(pkt.raw_hex)
+        hex_text.append("  (y: copy)\n", style="dim")
+        hex_text.append(dump)
+        hex_widget.update(hex_text)
 
         tag_val = str(pkt.tag) if pkt.tag is not None else "-"
-        phase_badge = (
-            f"[bold red]{escape(pkt.phase.value)}[/bold red]"
-            if pkt.is_error
-            else f"[bold green]{escape(pkt.phase.value)}[/bold green]"
-        )
         rel_str = format_duration_us(pkt.rel_us, smart=self._smart_time)
         delta_str = format_duration_us(pkt.delta_us, smart=self._smart_time)
-        lines = [
-            "[bold cyan]Packet[/bold cyan]",
-            f"  Seq: {pkt.seq} | Layer: {pkt.layer} | Phase: {phase_badge}",
-            f"  Dev: {escape(pkt.dev)} | EP: {escape(pkt.ep or '-')} | Tag: {tag_val}",
-            f"  Summary: [bold]{escape(pkt.desc)}[/bold]",
-            "[bold cyan]Timing[/bold cyan]",
-            f"  Time: {rel_str} | Delta: {delta_str} | Mono: {pkt.ts_us}us",
-        ]
+
+        detail_text = Text(no_wrap=True)
+        detail_text.append("Packet\n", style="bold cyan")
+        detail_text.append(f"  Seq: {pkt.seq} | Layer: {pkt.layer} | Phase: ")
+        detail_text.append(pkt.phase.value, style="bold red" if pkt.is_error else "bold green")
+        detail_text.append(f"\n  Dev: {pkt.dev} | EP: {pkt.ep or '-'} | Tag: {tag_val}\n")
+        detail_text.append("  Summary: ")
+        detail_text.append(pkt.desc, style="bold")
+        detail_text.append("\n")
+        detail_text.append("Timing\n", style="bold cyan")
+        detail_text.append(f"  Time: {rel_str} | Delta: {delta_str} | Mono: {pkt.ts_us}us")
         if "urb_latency_us" in pkt.details:
-            lines.append(
-                f"  URB Latency: [bold cyan]{escape(pkt.details['urb_latency_us'])} us[/bold cyan]"
-            )
+            detail_text.append("\n  URB Latency: ")
+            detail_text.append(f"{pkt.details['urb_latency_us']} us", style="bold cyan")
         if "late_arrival_us" in pkt.details:
-            lag = escape(pkt.details["late_arrival_us"])
-            lines.append(f"  [bold yellow]Late Arrival Lag: {lag} us[/bold yellow]")
+            detail_text.append(
+                f"\n  Late Arrival Lag: {pkt.details['late_arrival_us']} us",
+                style="bold yellow",
+            )
 
         extra_fields = {
             k: v
@@ -887,14 +946,15 @@ class UscapApp(App[None]):
             if k not in ("urb_latency_us", "late_arrival_us")
         }
         if extra_fields:
-            lines.append("[bold cyan]Decoded Fields[/bold cyan]")
+            detail_text.append("\n")
+            detail_text.append("Decoded Fields", style="bold cyan")
             for k, v in extra_fields.items():
-                val_esc = escape(v)
+                detail_text.append(f"\n  {k:<16}: ")
                 if k in ("bushound_equiv", "sense_key", "asc_desc") and pkt.is_error:
-                    lines.append(f"  {escape(k):<16}: [bold red]{val_esc}[/bold red]")
+                    detail_text.append(v, style="bold red")
                 else:
-                    lines.append(f"  {escape(k):<16}: {val_esc}")
-        detail_widget.update("\n".join(lines))
+                    detail_text.append(v)
+        detail_widget.update(detail_text)
 
     # --- Event Handlers & Actions ---
 
@@ -967,7 +1027,7 @@ class UscapApp(App[None]):
             seq = int(str(event.row_key.value))
         except ValueError:
             return
-        self._update_inspector(self._packets_by_seq.get(seq))
+        self._schedule_inspector_update(self._packets_by_seq.get(seq))
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.row_key is None or event.row_key.value is None:
@@ -1050,6 +1110,8 @@ class UscapApp(App[None]):
     def action_toggle_inspector(self) -> None:
         inspector = self.query_one("#inspector")
         inspector.display = not inspector.display
+        if inspector.display and self._selected_packet is not None:
+            self._update_inspector(self._selected_packet)
         self._notice = "Inspector shown." if inspector.display else "Inspector collapsed."
         self._update_status_bar()
 

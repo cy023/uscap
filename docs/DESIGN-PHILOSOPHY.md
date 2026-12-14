@@ -38,7 +38,7 @@
 
 在儲存除錯中，4 KB~1 MB 的扇區資料多半只是雜訊，但少了 1 個 byte 的標頭就可能看不懂錯誤原因：
 
-- `snaplen`（預設 `64` bytes）**只套用於 Bulk / Isoc 資料階段酬載**。
+- **介面分流的 `snaplen` 策略**：CLI / TUI 預設保留完整 Bulk / Isoc 資料酬載（搭配 8 MB `usbmon` ring、128 MB 位元組上限緩衝與 TUI Inspector 4 KB 即時預覽），MCP 則維持預設 `snaplen=64` 保護 LLM Context；任何 `--snaplen N` 都**只套用於 Bulk / Isoc 資料階段酬載**。
 - **永遠完整保留**：SCSI `CDB`、`SENSE`（含 BOT Auto-Sense 的 `REQUEST SENSE` Data-IN payload）、EP0 `CTL` 8-byte Setup、BOT 31B `CBW` / 13B `CSW`，以及 UASP Command / Sense / Response / Task Mgmt IU。
 - **兼顧隱私**：將 `snaplen` 設為 `0` 時，所有磁碟扇區資料完全不留存、也不會進入 LLM Context，但整套 USB + SCSI 協定標頭依然 100% 完整可除錯。
 

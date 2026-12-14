@@ -45,7 +45,7 @@
 | Bus Hound 欄位 / 階段 | `uscap` 對應位置 | 驗收重點 |
 | :--- | :--- | :--- |
 | `CDB` | `Layer=SCSI`, `Phase=CDB` | 完整保留 CDB Hex（不受 `snaplen` 截斷），解碼出指令名稱／LBA／區塊數 |
-| `IN` / `OUT` | `Layer=USB`, `Phase=IN` / `OUT` | 顯示 EP（如 `EP1 OUT` / `EP2 IN`）、BOT CBW/CSW 摘要與 `Tag`；Data 階段依 `snaplen`（預設 64B）截斷 |
+| `IN` / `OUT` | `Layer=USB`, `Phase=IN` / `OUT` | 顯示 EP（如 `EP1 OUT` / `EP2 IN`）、BOT CBW/CSW 摘要與 `Tag`；Data 階段預設保留完整資料（可用 `--snaplen N` 截斷） |
 | `CTL` | `Layer=USB`, `Phase=CTL` | 保留完整 8B Setup Packet（例如 `CLEAR_FEATURE(ENDPOINT_HALT)`、`GET DESCRIPTOR`） |
 | `USTS`（如 `STALL_PID`） | `Layer=USB`, `Phase=USTS` | Linux 負數 `errno`（如 `-32 EPIPE (STALL)`）正確轉譯並標記紅字錯誤 |
 | `SENSE` / `CHECK CONDITION` | `Phase=SENSE`（USB + SCSI 雙層）、`Phase=SCSI` | 完整保留 Sense Buffer，解碼出 Sense Key / ASC / ASCQ（如 `05/21/00`） |
@@ -76,7 +76,7 @@
 - [ ] 時間軸順序嚴格滿足（不可錯序）：  
   `SCSI CDB (READ(10) LBA=0, blocks=1)` → `USB OUT (CBW, IN 512B)` → `USB IN (512B)` → `USB IN (CSW Command Passed)` → `SCSI ok (GOOD)`
 - [ ] USB 層 `OUT (CBW)`、`IN (Data)`、`IN (CSW)` 三筆封包的 **`Tag` 完全一致**。
-- [ ] `USB IN (512B)` 記錄的前 64 Bytes Hex 與終端機 B `hexdump -C` 輸出**逐 byte 一致**，且 `full_len` 顯示 `512`。
+- [ ] `USB IN (512B)` 記錄的完整 512 Bytes Hex 與終端機 B `hexdump -C` 輸出**逐 byte 一致**，且 `full_len` 顯示 `512`。
 
 ---
 
@@ -145,7 +145,7 @@
 **驗收標準**：
 - [ ] 抓包過程中 TUI 畫面持續更新、按鍵（捲動、切換篩選、停止）沒有明顯凍結或延遲。
 - [ ] 結束摘要中 `dropped_packets` 為 `0`（若環境負載極高導致非 0，確認有正確計數回報而非靜默遺失）。
-- [ ] `IN` 封包的 `raw_hex` 長度受 `snaplen`（預設 64B）保護，記憶體占用維持穩定。
+- [ ] 環形緩衝受 50,000 筆與 `128 MB` 位元組上限保護（或以 `--snaplen 64` 截斷），記憶體占用維持穩定。
 
 ---
 

@@ -17,7 +17,7 @@
   * **CLI 模式**：提供 `list`、`cap`、`decode` 子指令，適合自動化腳本串接與快速單筆 Hex 解碼。
   * **TUI 模式**：基於 `textual` 的互動式終端機介面，支援 Phase 即時過濾、異常狀態高亮、Hex + ASCII Dump 檢視與匯出。
   * **MCP Server 模式**：針對 LLM Context Window 最佳化的 FastMCP 工具集，將完整封包暫存於 `/tmp`，供 AI Agent 查詢摘要統計、錯誤封包與前後上下文。
-* **可控擷取與雙格式輸出**：支援 `snaplen` Data Payload 截斷（預設保留前 64 Bytes，完整保留 CDB 與 Sense 標頭）、對齊表格排版與單行 JSONL 輸出。
+* **完整封包擷取與記憶體護欄**：CLI 與 TUI 預設擷取完整 Bulk/Isoc Data Payload（搭配 8 MB `usbmon` ring 與 128 MB 位元組上限環形緩衝，亦可隨時以 `--snaplen N` 截斷，且永遠完整保留 CDB 與 Sense 標頭）；MCP 模式維持預設 `snaplen=64` 保護 LLM Context Window。
 
 ---
 
@@ -165,8 +165,8 @@ uscap tui --dev 1.12
 uscap tui --open /tmp/uscap_cap_a1b2c3d4.jsonl   # 離線回放既有抓包檔（免 root）
 ```
 
-* **緊湊 1 行控制列與過濾列**：必選目標裝置下拉選單、`Start / Stop`（`s`）、`Clear`（`c`）、雙格式 `0600` 匯出（`x` `.jsonl`、`t` 對齊 `.txt`）、Layer 切換（`l`：`ALL`/`USB`/`SCSI`）、數字鍵 Phase 過濾（`1`–`9`/`0`/`a`）、僅看錯誤（`e`）與隱藏式即時搜尋列（`/`、`Esc` 清除）。
-* **封包表格與可收合詳情面板**：9 欄位（含 `Tag` 與 `u` 鍵智慧縮放／純 `us` 時間）、保留上下文跳轉錯誤列（`n`/`N`）、錯誤紅字高亮、可按 `i` 收合／展開的 Hex+ASCII 與分區高亮 Inspector，以及 `y` 一鍵複製 Hex。
+* **緊湊 1 行控制列與過濾列**：必選目標裝置下拉選單、`▶ Start / ■ Stop`（`s`）、`●Follow`（`f`，往上滾動自動暫停）、`Clear`（`c`）、雙格式 `0600` 匯出（`x` `.jsonl`、`t` 對齊 `.txt`）、Layer 切換（`l`：`ALL`/`USB`/`SCSI`）、數字鍵 Phase 過濾（`1`–`9`/`0`/`a`）、僅看錯誤（`e`）與隱藏式即時搜尋列（`/`、`Esc` 清除）。
+* **封包表格與可收合詳情面板**：9 欄位（含 `Tag` 與 `u` 鍵智慧縮放／純 `us` 時間）、保留上下文跳轉錯誤列（`n`/`N`）、錯誤紅字高亮、可按 `i` 收合／展開的 Hex+ASCII（預設 `4 KB` 即時預覽，按 `v` 展開完整 Payload）與分區高亮 Inspector，以及 `y` 一鍵複製 Hex。
 
 ### MCP Server 模式
 

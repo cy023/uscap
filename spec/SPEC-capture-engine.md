@@ -69,7 +69,7 @@ tests/
     - BOT `CBW`（31 bytes，`55 53 42 43`）與 `CSW`（13 bytes，`55 53 42 53`）完整保留；
     - UASP Command / Sense / Response IU 完整保留；
     - BOT `REQUEST SENSE`（opcode `0x03`）之後對應的 Bulk-IN Sense payload（上限 252 bytes）完整保留並以 `decode_sense()` 解碼；
-    - 其餘 Bulk/Isoc Data payload（`IN`/`OUT`/`ISOC`）截斷至 `snaplen`（預設 `64` bytes），同時於 `full_len` 記錄原始長度。
+    - 其餘 Bulk/Isoc Data payload（`IN`/`OUT`/`ISOC`）在 CLI/TUI 預設保留完整資料（`snaplen=None`，並自動將 `usbmon` ring buffer 擴展至 `8 MB`、以 `data.hex(" ")` C 層轉碼、搭配 `max_buffer_bytes = 128 MB` 位元組上限防 OOM）；指定 `snaplen >= 0`（如 MCP 預設 `64`）時則截斷至指定位元組數，並於 `full_len` 記錄原始長度。
   - **BOT 交易狀態追蹤與 UASP IU 狀態對應**：
     - `UsbmonReader` 針對每個 BOT 裝置維護輕量狀態（`active_cbw_tag`、`active_cbw_opcode`、`active_cbw_dir`）：
       1. 收到 31B `CBW` 時記錄 `tag` 與內嵌 `opcode`（例如 `0x03 REQUEST SENSE`），使後續 Data Stage（`IN`/`OUT`）與任何資料階段 `USTS -32 (EPIPE)` 皆自動帶上同一 `tag`；
@@ -112,8 +112,9 @@ tests/
 class CaptureConfig:
     dev: str                            # 必選：支援 "1.12", "/dev/sda", "/dev/sg0", "VID:PID"（不支援 All-Bus）
     phases: set[Phase] | None = None    # None 表示全部 Phase
-    snaplen: int = 64
+    snaplen: int | None = None          # None = 完整保留（CLI/TUI 預設）；MCP 預設 64
     max_buffer: int = 50_000
+    max_buffer_bytes: int = 128 * 1024 * 1024
     reorder_window_ms: float = 25.0
     jsonl_path: Path | None = None      # 若指定，一律以 0600 權限建立
     enable_pnp: bool = True

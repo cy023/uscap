@@ -17,7 +17,7 @@
   * **CLI**: Scriptable subcommands (`list`, `cap`, `decode`) for automation pipelines and quick hex decoding.
   * **TUI**: Interactive terminal interface built with `textual`, featuring live Phase toggles, error highlighting, Hex + ASCII dump inspection, and export.
   * **MCP Server**: Context-window-friendly FastMCP tools that save full captures to `/tmp` and let AI agents query summaries, errors, and surrounding packet context.
-* **Controlled Payload Capture & Output**: Configurable `snaplen` truncation (defaulting to 64 bytes of data payload while preserving full CDB and Sense headers), aligned table output, and structured JSONL export.
+* **Full Payload Capture with Memory Guardrails**: CLI and TUI capture full Bulk/Isoc data payloads by default (backed by an 8 MB `usbmon` ring and a 128 MB byte-budget ring buffer, with optional `--snaplen N` truncation that always preserves CDB and Sense headers); MCP defaults to `snaplen=64` to protect LLM context windows.
 
 ---
 
@@ -165,8 +165,8 @@ uscap tui --dev 1.12
 uscap tui --open /tmp/uscap_cap_a1b2c3d4.jsonl   # Offline replay (no root required)
 ```
 
-* **Compact 1-Line Control & Filter Bars**: Mandatory device selector dropdown (no All-Bus noise), `Start / Stop` (`s`), `Clear` (`c`), `Export` (`.jsonl` via `x` & aligned `.txt` via `t`, `0600`), Layer toggle (`ALL`/`USB`/`SCSI` via `l`), numeric-key Phase toggles (`1`–`9`, `0`, `a`), errors-only (`e`), and hidden live search (`/` / `Esc`).
-* **Packet Table & Collapsible Inspector**: 9 columns including `Tag` and auto-scaled `Time`/`Delta` (`u` toggles raw `us`), next/prev error jump (`n`/`N`) preserving context, red error highlighting, collapsible Hex+ASCII + structured decoded Inspector (`i`), and clipboard Hex copy (`y`).
+* **Compact 1-Line Control & Filter Bars**: Mandatory device selector dropdown (no All-Bus noise), `▶ Start / ■ Stop` (`s`), `●Follow` (`f`, auto-pauses on scroll-up), `Clear` (`c`), `Export` (`.jsonl` via `x` & aligned `.txt` via `t`, `0600`), Layer toggle (`ALL`/`USB`/`SCSI` via `l`), numeric-key Phase toggles (`1`–`9`, `0`, `a`), errors-only (`e`), and hidden live search (`/` / `Esc`).
+* **Packet Table & Collapsible Inspector**: 9 columns including `Tag` and auto-scaled `Time`/`Delta` (`u` toggles raw `us`), next/prev error jump (`n`/`N`) preserving context, red error highlighting, collapsible Hex+ASCII (`4 KB` instant preview; press `v` for full payload) + structured decoded Inspector (`i`), and clipboard Hex copy (`y`).
 
 ### MCP Server Mode
 

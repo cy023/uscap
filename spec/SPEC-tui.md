@@ -60,7 +60,8 @@ tests/unit/
    - **收斂高對比配色**：正常列低調易讀（僅 Phase 欄位做語意色標），錯誤列（`is_error=True`）以高對比紅色粗體醒目標記。
 5. **Collapsible Bottom Packet Inspector（可按 `i` 收合／展開）**：
    - 選取任一列即時展開：
-     - 左欄：完整 Hex + ASCII Dump（`format_hex_ascii_dump()`，含 `full_len` 與 `snaplen` 截斷提示）；
+     - 左欄：Hex + ASCII Dump（`format_hex_ascii_dump()`，預設即時預覽前 `4,096 B`，超過時標註並可按 `v` 切換完整展開；`y` 一鍵複製完整 raw hex）；
+     - 緩衝上限：除 `50,000` 筆上限外，同步強制 `128 MB` 位元組總量上限（`MAX_BUFFER_BYTES`），`/` 即時搜尋僅掃描每筆前 `256 B` payload，確保完整 Bulk 擷取下不 OOM 且零卡頓；
      - 右欄：結構化分區高亮（Metadata / Timing 突顯 `urb_latency_us` 與 `late_arrival_us` / Protocol Decoded Fields 突顯 Bus Hound 錯誤對應）。
    - 按 `y` 透過 Textual OSC-52 `copy_to_clipboard()` 一鍵複製選取封包的原始 Hex。
 6. **Offline Replay Mode（`uscap tui --open <file.jsonl>`）**：

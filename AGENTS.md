@@ -13,7 +13,7 @@
    - Always normalize events onto `CLOCK_MONOTONIC` (`trace_clock=mono` inside isolated `tracefs` instance `/sys/kernel/tracing/instances/uscap` for `ftrace`; paired `CLOCK_REALTIME ↔ CLOCK_MONOTONIC` sandwich calibration for `usbmon` binary `ts_sec`/`ts_usec`).
    - Compute raw monotonic timestamp (`ts_us`), relative timeline offset (`rel_us`), and inter-packet delta (`delta_us`).
 3. **Header Preservation over Payload**:
-   - `snaplen` (default `64` bytes) applies ONLY to bulk/isoc data payloads (`IN`/`OUT`/`ISOC` data stages).
+   - `snaplen` (CLI/TUI default `None` = full payload with `128 MB` byte-budget ring buffer and `8 MB` usbmon ring; MCP default `64` bytes to protect LLM context) applies ONLY to bulk/isoc data payloads (`IN`/`OUT`/`ISOC` data stages).
    - Never truncate SCSI `CDB`, `SENSE` buffers (including BOT `REQUEST SENSE` data-IN payloads), `CTL` setup packets, BOT `CBW` (31B) / `CSW` (13B) headers, or UASP Command/Sense/Response/Task-Mgmt IUs.
 4. **LLM Context Window Protection (`mcp_server.py`)**:
    - `start_capture`/`stop_capture` and `capture_traffic` MUST require a target `dev` (no all-bus capture), enforce single active capture via `flock`, write full JSONL traces to `/tmp/uscap_<id>.jsonl` with `0600` permissions, and return only compact statistics.
@@ -48,6 +48,6 @@ General rules (drafts, history rewrite, anti-drift, bilingual README, attributio
 
 - **Draft paths to keep ignored**: `tasks/`, `docs/PLAN.md`, `.norn/`, `.agents/`, `.archify/`.
 - **Commit scopes**: `foundation`, `codec`, `capture`, `tui`, `mcp`, `docs`. AI-assisted commits carry `Co-authored-by: Antigravity <antigravity@google.com>`.
-- **Constants to keep in sync across `README*.md`, `docs/`, `spec/`, `src/`**: `reorder_window_ms` `25 ms`, TUI flush `75 ms`, `snaplen` `64`, `max_packets` `100`/`500`, NTP step `500 µs`, TUI row cap `5000`. Behavior changes also update the matching `spec/SPEC-*.md` and its version.
+- **Constants to keep in sync across `README*.md`, `docs/`, `spec/`, `src/`**: `reorder_window_ms` `25 ms`, TUI flush `75 ms`, `snaplen` CLI/TUI `None` (full) / MCP `64`, byte budget `128 MB`, TUI Inspector preview `4096 B`, `max_packets` `100`/`500`, NTP step `500 µs`, TUI row cap `5000`. Behavior changes also update the matching `spec/SPEC-*.md` and its version.
 - **Pre-commit commands**: `.venv/bin/pytest tests/unit/` and `.venv/bin/ruff check src/ tests/`; scan tracked files for `/home/`, `cy023`, device serials, and API keys.
 - **Real captures**: never commit `*.jsonl` or `uscap_*.txt`; `docs/HARDWARE-VALIDATION.md` and examples use placeholder IDs only (e.g. `125f:dc1a`).

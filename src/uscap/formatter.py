@@ -37,6 +37,9 @@ def format_hex_grouped(
     return f"{out} ..." if truncated else out
 
 
+_ASCII_TRANS = bytes(b if 32 <= b <= 126 else ord(".") for b in range(256))
+
+
 def format_hex_ascii_dump(
     raw_hex: str,
     *,
@@ -59,19 +62,40 @@ def format_hex_ascii_dump(
     if not raw_bytes:
         return "(no payload bytes)"
 
-    offset_width = 6 if len(raw_bytes) > 0x10000 else 4
+    n_bytes = len(raw_bytes)
+    offset_width = 6 if n_bytes > 0x10000 else 4
     max_hex_width = width * 3 - 1 + max(0, (width - 1) // 4)
+    ascii_all = raw_bytes.translate(_ASCII_TRANS).decode("ascii")
     lines: list[str] = []
-    for offset in range(0, len(raw_bytes), width):
-        chunk = raw_bytes[offset : offset + width]
-        hex_parts: list[str] = []
-        for idx, b in enumerate(chunk):
-            if idx > 0 and idx % 4 == 0:
-                hex_parts.append("")
-            hex_parts.append(f"{b:02x}")
-        hex_str = " ".join(hex_parts)
-        ascii_str = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
-        lines.append(f"{offset:0{offset_width}x}:  {hex_str:<{max_hex_width}}  |{ascii_str}|")
+
+    if width == 16:
+        for offset in range(0, n_bytes, 16):
+            chunk = raw_bytes[offset : offset + 16]
+            h = chunk.hex(" ")
+            c_len = len(chunk)
+            if c_len == 16:
+                hex_str = f"{h[:11]}  {h[12:23]}  {h[24:35]}  {h[36:]}"
+            elif c_len > 12:
+                hex_str = f"{h[:11]}  {h[12:23]}  {h[24:35]}  {h[36:]}"
+            elif c_len > 8:
+                hex_str = f"{h[:11]}  {h[12:23]}  {h[24:]}"
+            elif c_len > 4:
+                hex_str = f"{h[:11]}  {h[12:]}"
+            else:
+                hex_str = h
+            ascii_str = ascii_all[offset : offset + c_len]
+            lines.append(f"{offset:0{offset_width}x}:  {hex_str:<{max_hex_width}}  |{ascii_str}|")
+    else:
+        for offset in range(0, n_bytes, width):
+            chunk = raw_bytes[offset : offset + width]
+            hex_parts: list[str] = []
+            for idx, b in enumerate(chunk):
+                if idx > 0 and idx % 4 == 0:
+                    hex_parts.append("")
+                hex_parts.append(f"{b:02x}")
+            hex_str = " ".join(hex_parts)
+            ascii_str = ascii_all[offset : offset + len(chunk)]
+            lines.append(f"{offset:0{offset_width}x}:  {hex_str:<{max_hex_width}}  |{ascii_str}|")
     return "\n".join(lines)
 
 

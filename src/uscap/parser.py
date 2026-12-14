@@ -19,6 +19,9 @@ class DecodedInfo:
 
 
 _HEX_SEP_RE = re.compile(r"[\s,:\-]+")
+_BE_U16 = struct.Struct(">H")
+_BE_U32 = struct.Struct(">I")
+_BE_U64 = struct.Struct(">Q")
 
 # Core SCSI SPC/SBC CDB opcodes
 SCSI_OPCODES: dict[int, str] = {
@@ -192,7 +195,7 @@ def decode_cdb(data: bytes) -> DecodedInfo:
         if len(data) >= 5:
             evpd = data[1] & 0x01
             page_code = data[2]
-            alloc_len = struct.unpack(">H", data[3:5])[0]
+            alloc_len = _BE_U16.unpack_from(data, 3)[0]
             details["evpd"] = str(evpd)
             details["page_code"] = f"0x{page_code:02x}"
             details["alloc_len"] = str(alloc_len)
@@ -226,8 +229,8 @@ def decode_cdb(data: bytes) -> DecodedInfo:
 
     elif opcode in (0x28, 0x2A, 0x35):  # READ(10), WRITE(10), SYNCHRONIZE CACHE(10)
         if len(data) >= 9:
-            lba = struct.unpack(">I", data[2:6])[0]
-            blocks = struct.unpack(">H", data[7:9])[0]
+            lba = _BE_U32.unpack_from(data, 2)[0]
+            blocks = _BE_U16.unpack_from(data, 7)[0]
             details["lba"] = str(lba)
             details["blocks"] = str(blocks)
             summary = f"{name} (LBA={lba}, blocks={blocks})"
@@ -236,7 +239,7 @@ def decode_cdb(data: bytes) -> DecodedInfo:
 
     elif opcode == 0x42:  # UNMAP
         if len(data) >= 9:
-            param_len = struct.unpack(">H", data[7:9])[0]
+            param_len = _BE_U16.unpack_from(data, 7)[0]
             details["anchor"] = str(data[1] & 0x01)
             details["param_len"] = str(param_len)
             summary = f"{name} (param_len={param_len})"
@@ -246,7 +249,7 @@ def decode_cdb(data: bytes) -> DecodedInfo:
     elif opcode == 0x5A:  # MODE SENSE(10)
         if len(data) >= 9:
             page_code = data[2] & 0x3F
-            alloc_len = struct.unpack(">H", data[7:9])[0]
+            alloc_len = _BE_U16.unpack_from(data, 7)[0]
             details["pc"] = str((data[2] >> 6) & 0x03)
             details["page_code"] = f"0x{page_code:02x}"
             details["alloc_len"] = str(alloc_len)
@@ -256,8 +259,8 @@ def decode_cdb(data: bytes) -> DecodedInfo:
 
     elif opcode in (0x88, 0x8A):  # READ(16), WRITE(16)
         if len(data) >= 14:
-            lba = struct.unpack(">Q", data[2:10])[0]
-            blocks = struct.unpack(">I", data[10:14])[0]
+            lba = _BE_U64.unpack_from(data, 2)[0]
+            blocks = _BE_U32.unpack_from(data, 10)[0]
             details["lba"] = str(lba)
             details["blocks"] = str(blocks)
             summary = f"{name} (LBA={lba}, blocks={blocks})"
@@ -267,7 +270,7 @@ def decode_cdb(data: bytes) -> DecodedInfo:
     elif opcode == 0x9E:  # SERVICE ACTION IN(16)
         if len(data) >= 14:
             sa = data[1] & 0x1F
-            alloc_len = struct.unpack(">I", data[10:14])[0]
+            alloc_len = _BE_U32.unpack_from(data, 10)[0]
             details["service_action"] = f"0x{sa:02x}"
             details["alloc_len"] = str(alloc_len)
             if sa == 0x10:
@@ -280,7 +283,7 @@ def decode_cdb(data: bytes) -> DecodedInfo:
 
     elif opcode == 0xA0:  # REPORT LUNS
         if len(data) >= 10:
-            alloc_len = struct.unpack(">I", data[6:10])[0]
+            alloc_len = _BE_U32.unpack_from(data, 6)[0]
             details["select_report"] = f"0x{data[2]:02x}"
             details["alloc_len"] = str(alloc_len)
             summary = f"{name} (len={alloc_len})"

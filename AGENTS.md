@@ -26,13 +26,14 @@
 
 ## Directory Layout
 - `spec/`: Approved V1 capability map (`capability-map.md`) and per-module specs (`SPEC-*.md`).
-- `scripts/setup_env.sh`: Kernel module (`usbmon`), isolated `tracefs` instance (`/sys/kernel/tracing/instances/uscap`), and non-root `uscap` group permissions.
+- `scripts/setup_env.sh`: Standalone bash fallback for kernel tracing setup (packaged entrypoint is `uscap setup` in `src/uscap/setup_env.py`).
+- `src/uscap/setup_env.py`: Packaged `uscap setup` (`--status`, `--teardown`, opt-in `--persist`) and root auto-bootstrap helper.
 - `src/uscap/models.py`: Core data contracts (`UnifiedPacket`, `Phase`, `StorageDevice`).
 - `src/uscap/device.py`: `/sys/bus/usb/devices` & `/sys/class/scsi_generic` topology mapper.
 - `src/uscap/capture.py`: Async/threaded dual-layer reader (`/dev/usbmon<N>` binary ioctl + `trace_pipe`).
 - `src/uscap/parser.py`: SCSI CDB, Sense Key/ASC/ASCQ, USB `errno`, BOT `CBW`/`CSW`, and UASP tag decoder.
 - `src/uscap/formatter.py`: Bus Hound-inspired aligned table formatter (with `Δt`) and JSONL serializer.
-- `src/uscap/cli.py`: `uscap list | cap | decode | tui | mcp`.
+- `src/uscap/cli.py`: `uscap list | cap | decode | tui | mcp | setup`.
 - `src/uscap/tui.py`: Textual interactive monitor.
 - `src/uscap/mcp_server.py`: FastMCP server tools.
 - `tests/`: Unit tests (mock binary `usbmon` & `ftrace` fixtures) + `SG_IO` fault-injection test script.
@@ -41,3 +42,12 @@
 - Run unit tests via `.venv/bin/pytest` (or `uv run pytest`); every parser rule (CDB, Sense, `USTS`, `CBW`/`CSW`, UASP IU) must have fixture-based tests.
 - Prefer explicit `ctypes` / `struct` definitions for `usbmon` binary packets (`usbmon_packet`) rather than fragile text parsing of `/sys/kernel/debug/usb/usbmon/<N>u`.
 - When modifying `models.py`, update `formatter.py`, `tui.py`, `mcp_server.py`, and tests in the same commit.
+
+## Git & Documentation Version Control
+General rules (drafts, history rewrite, anti-drift, bilingual README, attribution, pre-commit, real-world data) live in the global `AGENTS.md`. Project-specific details:
+
+- **Draft paths to keep ignored**: `tasks/`, `docs/PLAN.md`, `.norn/`, `.agents/`, `.archify/`.
+- **Commit scopes**: `foundation`, `codec`, `capture`, `tui`, `mcp`, `docs`. AI-assisted commits carry `Co-authored-by: Antigravity <antigravity@google.com>`.
+- **Constants to keep in sync across `README*.md`, `docs/`, `spec/`, `src/`**: `reorder_window_ms` `25 ms`, TUI flush `75 ms`, `snaplen` `64`, `max_packets` `100`/`500`, NTP step `500 µs`, TUI row cap `5000`. Behavior changes also update the matching `spec/SPEC-*.md` and its version.
+- **Pre-commit commands**: `.venv/bin/pytest tests/unit/` and `.venv/bin/ruff check src/ tests/`; scan tracked files for `/home/`, `cy023`, device serials, and API keys.
+- **Real captures**: never commit `*.jsonl` or `uscap_*.txt`; `docs/HARDWARE-VALIDATION.md` and examples use placeholder IDs only (e.g. `125f:dc1a`).

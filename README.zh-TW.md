@@ -52,76 +52,87 @@ uscap/
         ├── capture.py          # usbmon (binary) + ftrace + netlink 雙層擷取核心
         ├── parser.py           # SCSI CDB / Sense / USB errno / BOT / UASP 解碼器
         ├── formatter.py        # 欄位對齊表格排版與 JSONL 輸出器
-        ├── cli.py              # CLI 主程式與子指令入口
+        ├── setup_env.py        # 內建核心追蹤與權限初始化（`uscap setup`）
+        ├── cli.py              # CLI 主程式與子指令入口（list, cap, decode, tui, mcp, setup）
         ├── tui.py              # Textual 互動介面實作
         └── mcp_server.py       # FastMCP / MCPServer 工具定義入口
 ```
 
 ---
 
-## 環境準備與 Linux 執行說明
+## 安裝與環境設定
 
-### 系統需求與環境相容性
+### 快速安裝（日常開發 — 免 Root、支援重開機自動恢復）
+
+不需 `git clone`，直接透過 [`uv`](https://docs.astral.sh/uv/) 或 `pipx` 從 GitHub 安裝，再執行一次內建初始化即可：
+
+```bash
+uv tool install git+https://github.com/cy023/uscap.git   # 或：pipx install git+https://github.com/cy023/uscap.git
+sudo "$(command -v uscap)" setup --persist               # 若不希望安裝 systemd 開機恢復，省略 --persist 即可
+newgrp uscap                                             # 立即套用群組權限（或重新登入）
+```
+
+確認環境就緒後即可開始擷取：
+
+```bash
+uscap setup --status    # 確認所有項目皆為 [OK]
+uscap list              # 查出目標 Bus.Dev 與 /dev/sgX
+uscap tui               # 啟動互動式 TUI
+```
+
+### 臨時測試機零設定模式（免建群組、即裝即抓）
+
+直接以 `root` 執行時，`uscap` 會自動載入 `usbmon` 並建立隔離 `tracefs` instance（`/sys/kernel/tracing/instances/uscap`），不會新增使用者群組、udev 規則或 systemd 服務：
+
+```bash
+uv tool install git+https://github.com/cy023/uscap.git
+sudo "$(command -v uscap)" tui
+```
+
+### 環境診斷、移除與進階部署
+
+```bash
+uscap setup --status                          # 唯讀環境狀態檢查（免 root）
+sudo "$(command -v uscap)" setup --teardown   # 移除隔離 tracefs instance 與開機恢復服務
+```
+
+<details>
+<summary><strong>系統需求與 WSL 2 相容性</strong></summary>
 
 * **完整支援**：64-bit Linux（`x86_64` / `aarch64`）、Python `3.10+`，核心需具備 `usbmon`（`CONFIG_USB_MON`）、`tracefs`（`/sys/kernel/tracing`）與 SCSI tracepoints（`events/scsi/*`），主流桌面與伺服器發行版多已預設內建。
 * **WSL 2（有限度可用）**：需核心啟用 `CONFIG_USB_MON`（微軟官方 `linux-msft-wsl-6.18.y` 已預設開啟；舊版 `6.6.y` 預設未開，可在 WSL 內執行 `zgrep CONFIG_USB_MON /proc/config.gz` 確認）並透過 `usbipd-win` 掛載裝置；因經過 USB/IP 封裝，延遲會混入虛擬網路抖動且 UASP 支援有限，實務除錯仍建議使用原生 Linux。
 * **不支援**：32-bit / Big-Endian Linux、WSL 1、原生 Windows 與 macOS（即時抓包依賴 64-bit Linux `usbmon` ABI 與 `tracefs`）。
 
-### 1. 系統核心與權限初始化
+</details>
 
-在每台首次執行的 Linux 機器上，執行 `scripts/setup_env.sh` 載入 `usbmon`、建立獨立 `tracefs` instance（`/sys/kernel/tracing/instances/uscap`，設定 `trace_clock=mono` 與 `buffer_percent=0`）、啟用 5 項 SCSI 追蹤事件，並設定該 instance 與 `/dev/usbmon*` 的 `uscap` 群組非 `root` 權限：
-
-```bash
-sudo ./scripts/setup_env.sh --user "$USER"
-newgrp uscap                        # 立即套用群組權限（或重新登入）
-./scripts/setup_env.sh --status     # 確認所有項目皆為 [OK]
-```
-
-> **重開機提醒**：`/sys/kernel/tracing/instances/uscap` 位於虛擬檔案系統 `tracefs`，重開機後會清除（腳本維持最小侵入，不安裝 systemd 服務）。重開機後有需要抓包時重跑一次 `sudo ./scripts/setup_env.sh` 即可；欲移除隔離 instance 可執行 `sudo ./scripts/setup_env.sh --teardown`。
-
-### 2. 安裝與跨機部署（支援離線測試機）
-
-**方式 A — 標準 Python `venv` 或 `uv`（從專案目錄安裝）：**
+<details>
+<summary><strong>開發者安裝（從專案目錄）</strong></summary>
 
 ```bash
-# 使用標準 Python venv + pip
-python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+git clone https://github.com/cy023/uscap.git && cd uscap
+uv venv && uv pip install -e ".[dev]"        # 或：python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+sudo .venv/bin/uscap setup --persist         # 或獨立備用腳本：sudo ./scripts/setup_env.sh --user "$USER"
 
-# 或使用 uv
-uv venv && uv pip install -e ".[dev]"
+# 選用（第二個終端機）：送出安全唯讀無效指令，驗證 CHECK CONDITION + SENSE 完整鏈路
+sudo .venv/bin/python tests/hardware/sg_fault_inject.py --sg /dev/sgX --mode invalid-cdb --confirm
 ```
 
-**方式 B — 安裝為全域指令（`uv tool` / `pipx`）：**
+</details>
 
-```bash
-uv tool install /path/to/uscap
-# 或
-pipx install /path/to/uscap
-```
-
-**方式 C — 離線／無外網 Linux 測試機部署：**
+<details>
+<summary><strong>離線／無外網 Linux 測試機部署</strong></summary>
 
 ```bash
 # 在有網路的機器打包 wheel 與相依套件：
-pip download -d wheelhouse .
+pip download -d wheelhouse git+https://github.com/cy023/uscap.git
 
-# 將 wheelhouse/ 與 scripts/setup_env.sh 複製到目標 Linux 機器後執行：
+# 將 wheelhouse/ 複製到目標 Linux 機器即可（初始化已內建於套件，不需額外複製腳本）：
 python3 -m venv .venv
 .venv/bin/pip install --no-index --find-links=wheelhouse uscap
+sudo .venv/bin/uscap setup --persist         # 或直接：sudo .venv/bin/uscap tui
 ```
 
-### 3. Linux 實機快速驗證流程
-
-```bash
-# 1. 查出目標 USB 儲存裝置的 Bus.Dev 與 /dev/sgX
-.venv/bin/uscap list
-
-# 2. 啟動互動式 TUI（或 CLI：.venv/bin/uscap cap --dev <Bus.Dev> --wide）
-.venv/bin/uscap tui --dev <Bus.Dev>
-
-# 3. 選用（第二個終端機）：送出安全唯讀無效指令，驗證 CHECK CONDITION + SENSE 完整鏈路
-sudo .venv/bin/python tests/hardware/sg_fault_inject.py --sg /dev/sgX --mode invalid-cdb --confirm
-```
+</details>
 
 ---
 

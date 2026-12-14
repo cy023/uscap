@@ -52,7 +52,8 @@ uscap/
         ├── capture.py          # Dual-layer reader for usbmon (binary) + ftrace + netlink
         ├── parser.py           # SCSI CDB / Sense / USB errno / BOT / UASP decoders
         ├── formatter.py        # Aligned table formatter and JSONL serializer
-        ├── cli.py              # CLI commands (list, cap, decode, tui, mcp)
+        ├── setup_env.py        # Built-in kernel tracing & permission setup (`uscap setup`)
+        ├── cli.py              # CLI commands (list, cap, decode, tui, mcp, setup)
         ├── tui.py              # Textual interactive TUI implementation
         └── mcp_server.py       # FastMCP / MCPServer tool definitions
 ```
@@ -61,67 +62,77 @@ uscap/
 
 ## Setup & Installation
 
-### System Requirements & Environment Compatibility
+### Quick Install (Daily Use — Non-Root, Survives Reboots)
+
+No `git clone` required. Install directly from GitHub with [`uv`](https://docs.astral.sh/uv/) or `pipx`, then run the built-in setup once:
+
+```bash
+uv tool install git+https://github.com/cy023/uscap.git   # or: pipx install git+https://github.com/cy023/uscap.git
+sudo "$(command -v uscap)" setup --persist               # omit --persist to skip systemd boot persistence
+newgrp uscap                                             # apply group immediately (or re-login)
+```
+
+Verify everything is ready, then start capturing:
+
+```bash
+uscap setup --status    # confirm all checks show [OK]
+uscap list              # find target Bus.Dev / /dev/sgX
+uscap tui               # launch interactive TUI
+```
+
+### Zero-Setup One-Off Capture (Temporary Lab Machine)
+
+When running directly as `root`, `uscap` automatically loads `usbmon` and initializes the isolated `tracefs` instance (`/sys/kernel/tracing/instances/uscap`) without creating groups, udev rules, or systemd services:
+
+```bash
+uv tool install git+https://github.com/cy023/uscap.git
+sudo "$(command -v uscap)" tui
+```
+
+### Diagnostics, Teardown & Advanced Deployment
+
+```bash
+uscap setup --status                          # read-only environment check (no root required)
+sudo "$(command -v uscap)" setup --teardown   # remove tracefs instance & boot persistence unit
+```
+
+<details>
+<summary><strong>System Requirements &amp; WSL 2 Compatibility</strong></summary>
 
 * **Supported**: 64-bit Linux (`x86_64` / `aarch64`) with Python `3.10+`, `usbmon` (`CONFIG_USB_MON`), `tracefs` (`/sys/kernel/tracing`), and SCSI tracepoints (`events/scsi/*`).
 * **WSL 2 (Limited)**: Only works if your WSL 2 kernel enables `CONFIG_USB_MON` (e.g., official `linux-msft-wsl-6.18.y`; older `6.6.y` disables `CONFIG_USB_MON` by default) and devices are attached via `usbipd-win`. Timings include USB/IP jitter and UASP support is limited — prefer native Linux for protocol debugging.
 * **Not Supported**: 32-bit / big-endian Linux, WSL 1, native Windows, and macOS (live capture depends on 64-bit Linux `usbmon` ABI and `tracefs`).
 
-### 1. Kernel Tracing & Permissions
+</details>
 
-Run `scripts/setup_env.sh` to load `usbmon`, create an isolated `tracefs` instance (`/sys/kernel/tracing/instances/uscap`) on `mono` clock with `buffer_percent=0`, enable SCSI tracepoints, and grant non-root `uscap` group access to that instance and `/dev/usbmon*`:
-
-```bash
-sudo ./scripts/setup_env.sh --user "$USER"
-newgrp uscap                        # Apply group membership immediately (or re-login)
-./scripts/setup_env.sh --status     # Verify all checks show [OK]
-```
-
-> **Reboot note**: `/sys/kernel/tracing/instances/uscap` lives on virtual `tracefs` and is cleared on reboot (no systemd service is installed). Re-run `sudo ./scripts/setup_env.sh` after a reboot when needed, or run `sudo ./scripts/setup_env.sh --teardown` to remove the instance.
-
-### 2. Install & Run on Any Linux Machine
-
-**Option A — Standard Python `venv` or `uv` (from cloned repo):**
+<details>
+<summary><strong>Developer Install (from cloned repo)</strong></summary>
 
 ```bash
-# With standard Python venv + pip
-python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+git clone https://github.com/cy023/uscap.git && cd uscap
+uv venv && uv pip install -e ".[dev]"        # or: python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+sudo .venv/bin/uscap setup --persist         # or standalone fallback: sudo ./scripts/setup_env.sh --user "$USER"
 
-# Or with uv
-uv venv && uv pip install -e ".[dev]"
+# Optional safe read-only CHECK CONDITION + SENSE verification (second terminal):
+sudo .venv/bin/python tests/hardware/sg_fault_inject.py --sg /dev/sgX --mode invalid-cdb --confirm
 ```
 
-**Option B — Global CLI install (`uv tool` / `pipx`):**
+</details>
 
-```bash
-uv tool install /path/to/uscap
-# or
-pipx install /path/to/uscap
-```
-
-**Option C — Offline / Air-Gapped Linux Test Machine:**
+<details>
+<summary><strong>Offline / Air-Gapped Linux Test Machine</strong></summary>
 
 ```bash
 # On a machine with internet access:
-pip download -d wheelhouse .
+pip download -d wheelhouse git+https://github.com/cy023/uscap.git
 
-# Copy wheelhouse/ and scripts/setup_env.sh to the target Linux machine, then:
+# Copy wheelhouse/ to the target Linux machine (setup is built into the package — no extra scripts needed):
 python3 -m venv .venv
 .venv/bin/pip install --no-index --find-links=wheelhouse uscap
+sudo .venv/bin/uscap setup --persist         # or simply: sudo .venv/bin/uscap tui
 ```
 
-### 3. Quick Hardware Verification
-
-```bash
-# 1. Identify target USB Mass Storage device (Bus.Dev and /dev/sgX)
-.venv/bin/uscap list
-
-# 2. Launch interactive TUI (or CLI: .venv/bin/uscap cap --dev <Bus.Dev> --wide)
-.venv/bin/uscap tui --dev <Bus.Dev>
-
-# 3. Optional (second terminal): trigger safe read-only CHECK CONDITION + SENSE
-sudo .venv/bin/python tests/hardware/sg_fault_inject.py --sg /dev/sgX --mode invalid-cdb --confirm
-```
+</details>
 
 ---
 

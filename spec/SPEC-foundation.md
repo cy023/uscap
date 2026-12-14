@@ -1,7 +1,7 @@
-# Spec: `foundation` — V1
+# Spec: `foundation` — V1.1
 
 > Module id: `foundation` (see [capability-map.md](./capability-map.md))  
-> Status: Approved (2026-12-12)
+> Status: Approved (V1: 2026-12-12; V1.1: 2026-12-14 — packaged `uscap setup` + opt-in `--persist` + root auto-bootstrap)
 
 ## Objective
 建立 `uscap` 專案基礎骨架、凍結全專案單一真相來源（Single Source of Truth）資料契約 `models.py`、提供安全的 Linux 核心追蹤權限初始化腳本 `scripts/setup_env.sh`，並實作 `/sys` USB↔SCSI 裝置拓撲掃描器（`device.py`）與 `uscap list` 指令。
@@ -154,13 +154,14 @@ class UnifiedPacket:
 - 介面過濾規則：僅收錄 `bInterfaceClass == "08"`（USB Mass Storage Class）或綁定 `usb-storage` / `uas` 驅動之介面（注意：許多現代 USB-NVMe/SATA 外接盒同時提供 altsetting 0 = `0x50` BOT 與 altsetting 1 = `0x62` UASP，掃描器以目前生效介面與實際綁定之驅動為準）。
 - 衍生屬性：`vid_pid` (`f"{vid}:{pid}"`)、`dev_id` (`f"{bus}.{addr}"`)、`sd_node`（第一筆或 `None`）、`sg_node`（第一筆或 `None`）。
 
-### 4. `setup_env.sh` 行為契約
+### 4. `uscap setup`（`src/uscap/setup_env.py`）與 `scripts/setup_env.sh` 行為契約
 - 使用獨立 `tracefs` instance：優先 `/sys/kernel/tracing/instances/uscap`（若未掛載則 fallback `/sys/kernel/debug/tracing/instances/uscap`），絕不修改全域 `trace_clock` 或讀取全域 `trace_pipe`。
 - 啟用事件：`scsi_dispatch_cmd_start`、`scsi_dispatch_cmd_done`、`scsi_dispatch_cmd_error`、`scsi_dispatch_cmd_timeout`、`scsi_eh_wakeup`。
-- 將該 instance 的 `trace_clock` 設為 `mono`。
+- 將該 instance 的 `trace_clock` 設為 `mono`、`buffer_percent` 設為 `0`、`tracing_on` 設為 `0`。
 - 建立 `uscap` 系統群組並將目標使用者加入群組；設定 `/dev/usbmon*` 權限為 `root:uscap 0640` 並寫入 `/etc/udev/rules.d/99-uscap.rules`（支援 `--no-udev` 跳過持久化規則）；設定 `instances/uscap` 相關檔案群組權限（`trace_pipe` 為 `0640`，`trace` 與 `tracing_on` 為 `0660`，使 `CaptureSession` 可清空殘留緩衝並於抓包起訖開關 `tracing_on`）。
-- 預設不安裝 systemd service（維持最小系統侵入；因 `tracefs` 為虛擬檔案系統，重開機後有需要時重新執行 `sudo ./scripts/setup_env.sh` 即可）。
-- 支援 `--status`（僅讀取檢查，不修改系統）與 `--teardown`（移除 `instances/uscap` 並關閉追蹤）。
+- 預設不安裝 systemd service（維持最小系統侵入）；若使用者明確指定 `uscap setup --persist`，則安裝 `/etc/modules-load.d/uscap.conf` 與 oneshot `uscap-tracefs.service`（開機自動呼叫 `uscap setup --no-udev`）。
+- 支援 `--status`（僅讀取檢查，不修改系統）與 `--teardown`（移除 `instances/uscap` 並一併清除任何 `--persist` 檔案）。
+- 提供 `ensure_root_runtime_ready()`：當使用者直接以 `root` 執行 `uscap cap` / `uscap tui` 時，自動補建 `usbmon` 與隔離 `tracefs` instance（不改動群組、udev 或 systemd），達成臨時測試機零設定即抓。
 
 ## Code Style
 - 一律使用 `from __future__ import annotations` 與完整型別標註。

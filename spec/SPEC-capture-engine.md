@@ -88,6 +88,7 @@ tests/
 - 預設讀取 `/sys/kernel/tracing/instances/uscap/trace_pipe`（支援 fallback `/sys/kernel/debug/tracing/instances/uscap/trace_pipe` 與 `trace_dir` 注入）。
 - **單一活躍擷取鎖與乾淨生命週期**：
   - `CaptureSession.start()` 必須先取得非阻塞 `fcntl.flock`（`/tmp/uscap_ftrace.lock`），防止多進程同時搶讀破壞性的 `trace_pipe`；若已被佔用則立即 fail-fast 提示衝突。
+  - 若以 `root`（`geteuid() == 0`）直接執行且 `usbmon` 或 `instances/uscap` 尚未初始化，`start()` 會透過 `ensure_root_runtime_ready()` 自動完成最小隔離初始化（不建立群組或 systemd 服務），讓臨時測試機直接 `sudo uscap cap/tui` 即可運作。
   - 取得鎖後清空 `instances/uscap/trace` 緩衝並寫入 `tracing_on = 1`；`stop()` 時寫入 `tracing_on = 0` 並釋放鎖，確保零殘留舊封包與零閒置核心開銷。
 - **多 LUN 精準過濾**：若目標選擇器為多 LUN 裝置中的特定 `/dev/sdX` / `/dev/sgX`，`ftrace` 精準過濾至該 `host:channel:id:lun`，`usbmon` 過濾該 USB 裝置並盡力依 BOT `bCBWLUN` / UASP `lun` 比對。
 - 完整對齊本機 Linux 7.0 `include/trace/events/scsi.h` 格式：

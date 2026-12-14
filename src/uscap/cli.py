@@ -124,7 +124,7 @@ def decode_payload(
         except ValueError as exc:
             console.print(f"[red]Invalid hex input: {exc}[/red]")
             raise typer.Exit(code=1) from exc
-        raw_hex = " ".join(f"{b:02x}" for b in raw_bytes)
+        raw_hex = raw_bytes.hex(" ")
         info = auto_decode(raw_bytes, hint=norm_kind)
 
     if as_json:
@@ -207,10 +207,13 @@ def capture_command(
         "--duration",
         help="Stop automatically after N seconds (default: run until Ctrl+C or PNP remove).",
     ),
-    snaplen: int = typer.Option(
-        64,
+    snaplen: int | None = typer.Option(
+        None,
         "--snaplen",
-        help="Maximum Bulk/Isoc data payload bytes to retain (headers are never truncated).",
+        help=(
+            "Optional max Bulk/Isoc data payload bytes to retain "
+            "(default: full payload up to kernel usbmon ring cap; headers never truncated)."
+        ),
     ),
     wide: bool = typer.Option(
         False,
@@ -295,10 +298,13 @@ def tui_command(
             help="Open an existing .jsonl capture file for offline TUI replay (no root required).",
         ),
     ] = None,
-    snaplen: int = typer.Option(
-        64,
+    snaplen: int | None = typer.Option(
+        None,
         "--snaplen",
-        help="Maximum Bulk/Isoc data payload bytes to retain (headers are never truncated).",
+        help=(
+            "Optional max Bulk/Isoc data payload bytes to retain "
+            "(default: full payload up to kernel usbmon ring cap; headers never truncated)."
+        ),
     ),
 ) -> None:
     """Launch the interactive Textual terminal monitor (live capture or offline .jsonl replay)."""

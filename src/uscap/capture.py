@@ -312,7 +312,12 @@ class _PendingUrb:
 
 
 def _bytes_to_hex(data: bytes) -> str:
-    return " ".join(f"{b:02x}" for b in data)
+    return data.hex(" ") if data else ""
+
+
+def _packet_mem_bytes(pkt: UnifiedPacket) -> int:
+    """Approximate in-memory weight of a UnifiedPacket for byte-budget eviction."""
+    return len(pkt.raw_hex) + len(pkt.desc) + 256
 
 
 class UsbmonDecoder:
@@ -324,14 +329,14 @@ class UsbmonDecoder:
         bus: int,
         addr: int,
         protocol: TransportProtocol = "BOT",
-        snaplen: int = 64,
+        snaplen: int | None = None,
         calibrator: ClockCalibrator | None = None,
         target_lun_num: int | None = None,
     ) -> None:
         self.bus = bus
         self.addr = addr
         self.protocol = protocol
-        self.snaplen = max(0, snaplen)
+        self.snaplen: int | None = None if snaplen is None else max(0, snaplen)
         self.calibrator = calibrator or ClockCalibrator()
         self.target_lun_num = target_lun_num
         self._dev_id = f"{bus}.{addr}"
@@ -341,6 +346,11 @@ class UsbmonDecoder:
         self._bot_tag: int | None = None
         self._bot_opcode: int | None = None
         self._bot_lun: int | None = None
+
+    def _slice_payload(self, data: bytes) -> bytes:
+        if self.snaplen is None:
+            return data
+        return data[: self.snaplen] if self.snaplen > 0 else b""
 
     def feed_packet(self, raw_packet: bytes | memoryview) -> list[RawEvent]:
         """Feed one raw 64B header + payload packet; returns 0 or 1 merged RawEvent."""
@@ -401,7 +411,7 @@ class UsbmonDecoder:
 
         # 2. Isochronous transfers
         if hdr.xfer_type == _XFER_ISO:
-            shown = data[: self.snaplen] if self.snaplen > 0 else b""
+            shown = self._slice_payload(data)
             details = self._base_details(latency_us)
             return [
                 RawEvent(
@@ -466,7 +476,7 @@ class UsbmonDecoder:
                 details = {"urb_state": "pending", **setup_info.details}
             else:
                 phase = Phase.IN if is_in else Phase.OUT
-                shown = pending.data[: self.snaplen] if self.snaplen > 0 else b""
+                shown = self._slice_payload(pending.data)
                 raw_hex = _bytes_to_hex(shown)
                 desc = f"[PENDING] {phase.value} ({pending.length}B, no completion)"
                 details = {"urb_state": "pending"}
@@ -537,7 +547,7 @@ class UsbmonDecoder:
                 is_error=is_err,
             )
 
-        shown = data[: self.snaplen] if self.snaplen > 0 else b""
+        shown = self._slice_payload(data)
         if hdr.status not in (0, -121, -115):
             err_info = decode_usb_errno(hdr.status)
             details.update(err_info.details)
@@ -665,7 +675,7 @@ class UsbmonDecoder:
             )
 
         # Regular Bulk Data Stage -> apply snaplen truncation ONLY here
-        shown = payload[: self.snaplen] if self.snaplen > 0 else b""
+        shown = self._slice_payload(payload)
         phase = Phase.IN if is_in else Phase.OUT
         return RawEvent(
             ts_us=ts_us,
@@ -774,7 +784,7 @@ class UsbmonDecoder:
                 )
 
         # UASP Bulk Data-In / Data-Out -> apply snaplen
-        shown = payload[: self.snaplen] if self.snaplen > 0 else b""
+        shown = self._slice_payload(payload)
         phase = Phase.IN if is_in else Phase.OUT
         return RawEvent(
             ts_us=ts_us,
@@ -799,13 +809,28 @@ class UsbmonKernelReader:
         *,
         bus: int,
         decoder: UsbmonDecoder,
-        ring_size_bytes: int = 2 * 1024 * 1024,
-        fetch_cap_bytes: int = 512,
+        ring_size_bytes: int | None = None,
+        fetch_cap_bytes: int | None = None,
     ) -> None:
         self.bus = bus
         self.decoder = decoder
+        if ring_size_bytes is None:
+            ring_size_bytes = (
+                8 * 1024 * 1024 if decoder.snaplen is None else 2 * 1024 * 1024
+            )
         self.ring_size_bytes = ring_size_bytes
-        self.fetch_cap_bytes = max(fetch_cap_bytes, decoder.snaplen, 256)
+        if fetch_cap_bytes is None:
+            self.fetch_cap_bytes = (
+                ring_size_bytes // 4
+                if decoder.snaplen is None
+                else max(512, decoder.snaplen, 256)
+            )
+        else:
+            self.fetch_cap_bytes = (
+                fetch_cap_bytes
+                if decoder.snaplen is None
+                else max(fetch_cap_bytes, decoder.snaplen, 256)
+            )
         self._fd: int | None = None
         self._mm: mmap.mmap | None = None
         self._ring_size = 0
@@ -829,7 +854,11 @@ class UsbmonKernelReader:
         try:
             fcntl.ioctl(self._fd, MON_IOCT_RING_SIZE, self.ring_size_bytes)
         except OSError:
-            pass
+            if self.ring_size_bytes > 2 * 1024 * 1024:
+                try:
+                    fcntl.ioctl(self._fd, MON_IOCT_RING_SIZE, 2 * 1024 * 1024)
+                except OSError:
+                    pass
 
         try:
             actual_size = fcntl.ioctl(self._fd, MON_IOCQ_RING_SIZE, 0)
@@ -902,8 +931,9 @@ class UsbmonKernelReader:
         on_event: Callable[[RawEvent], None],
     ) -> None:
         assert self._fd is not None
+        getx_alloc = min(self.fetch_cap_bytes, 256 * 1024)
         hdr_buf = (ctypes.c_ubyte * USBMON_HEADER_STRUCT.size)()
-        data_buf = (ctypes.c_ubyte * self.fetch_cap_bytes)()
+        data_buf = (ctypes.c_ubyte * getx_alloc)()
         while not stop_event.is_set():
             ready, _, _ = select.select([self._fd], [], [], 0.05)
             if not ready:
@@ -911,7 +941,7 @@ class UsbmonKernelReader:
             req = _MonBinGet(
                 hdr=ctypes.addressof(hdr_buf),
                 data=ctypes.addressof(data_buf),
-                alloc=self.fetch_cap_bytes,
+                alloc=getx_alloc,
             )
             try:
                 fcntl.ioctl(self._fd, MON_IOCX_GETX, req, True)
@@ -919,7 +949,7 @@ class UsbmonKernelReader:
                 break
             fields = USBMON_HEADER_STRUCT.unpack_from(bytes(hdr_buf), 0)
             hdr = UsbmonHeader(*fields)
-            payload = bytes(data_buf[: min(hdr.len_cap, self.fetch_cap_bytes)])
+            payload = bytes(data_buf[: min(hdr.len_cap, getx_alloc)])
             for ev in self.decoder.feed_header_and_data(hdr, payload):
                 on_event(ev)
 
@@ -1432,8 +1462,9 @@ class CaptureConfig:
 
     dev: str
     phases: set[Phase] | None = None
-    snaplen: int = 64
+    snaplen: int | None = None
     max_buffer: int = 50_000
+    max_buffer_bytes: int = 128 * 1024 * 1024
     reorder_window_ms: float = 25.0
     jsonl_path: Path | None = None
     enable_pnp: bool = True
@@ -1496,6 +1527,7 @@ class CaptureSession:
         self._calibrator = ClockCalibrator()
         self._merger = MonotonicMerger(reorder_window_ms=config.reorder_window_ms)
         self._buffer: deque[UnifiedPacket] = deque(maxlen=config.max_buffer)
+        self._buffer_bytes: int = 0
         self._subscribers: list[Callable[[UnifiedPacket], None]] = []
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -1754,7 +1786,17 @@ class CaptureSession:
         if self.config.phases is not None and pkt.phase not in self.config.phases:
             return
         with self._lock:
+            if len(self._buffer) == self._buffer.maxlen and self._buffer:
+                self._buffer_bytes -= _packet_mem_bytes(self._buffer[0])
             self._buffer.append(pkt)
+            self._buffer_bytes += _packet_mem_bytes(pkt)
+            while (
+                self.config.max_buffer_bytes > 0
+                and self._buffer_bytes > self.config.max_buffer_bytes
+                and len(self._buffer) > 1
+            ):
+                evicted = self._buffer.popleft()
+                self._buffer_bytes -= _packet_mem_bytes(evicted)
             self._total_packets += 1
             self._phase_counts[pkt.phase.value] += 1
             if pkt.is_error:

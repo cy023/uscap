@@ -818,3 +818,116 @@ def test_cli_cap_requires_dev_option() -> None:
     assert "--dev" in res.output
 
 
+def test_usbmon_default_snaplen_is_full_and_ring_scales_to_8mb() -> None:
+    from uscap.capture import UsbmonKernelReader
+
+    cal = ClockCalibrator(clock_gettime_ns=lambda _: 1_000_000_000)
+    dec_full = UsbmonDecoder(bus=1, addr=12, protocol="BOT", calibrator=cal)
+    assert dec_full.snaplen is None
+
+    # 4096B Bulk IN payload must be preserved in full when snaplen=None
+    payload = bytes(i & 0xFF for i in range(4096))
+    dec_full.feed_packet(
+        pack_usbmon_packet(
+            urb_id=901,
+            ev_type=ord("S"),
+            xfer_type=3,
+            epnum=0x81,
+            devnum=12,
+            busnum=1,
+            ts_sec=10,
+            ts_usec=100,
+            length=4096,
+        )
+    )
+    evs = dec_full.feed_packet(
+        pack_usbmon_packet(
+            urb_id=901,
+            ev_type=ord("C"),
+            xfer_type=3,
+            epnum=0x81,
+            devnum=12,
+            busnum=1,
+            ts_sec=10,
+            ts_usec=300,
+            length=4096,
+            data=payload,
+        )
+    )
+    assert len(evs) == 1
+    assert evs[0].phase is Phase.IN
+    assert evs[0].full_len == 4096
+    assert len(evs[0].raw_hex.split()) == 4096
+
+    reader_full = UsbmonKernelReader(bus=1, decoder=dec_full)
+    assert reader_full.ring_size_bytes == 8 * 1024 * 1024
+    assert reader_full.fetch_cap_bytes == 2 * 1024 * 1024
+
+    dec_capped = UsbmonDecoder(bus=1, addr=12, protocol="BOT", snaplen=64, calibrator=cal)
+    reader_capped = UsbmonKernelReader(bus=1, decoder=dec_capped)
+    assert reader_capped.ring_size_bytes == 2 * 1024 * 1024
+    assert reader_capped.fetch_cap_bytes == 512
+
+
+def test_capture_session_enforces_max_buffer_bytes_budget(tmp_path: Path) -> None:
+    target_dev = StorageDevice(
+        vid="0781", pid="5583", bus=1, addr=12, port_path="1-2", scsi_host=2
+    )
+    large_hex = " ".join(["aa"] * 1000)  # ~3000 bytes raw_hex per packet
+    usb_events = [
+        RawEvent(
+            ts_us=1_000 + i * 100,
+            layer="USB",
+            dev="1.12",
+            ep="EP1 IN",
+            phase=Phase.IN,
+            raw_hex=large_hex,
+            full_len=1000,
+            desc="IN (1000B)",
+        )
+        for i in range(10)
+    ]
+
+    class _FakeWorker:
+        def __init__(self, events: list[RawEvent]) -> None:
+            self._events = events
+
+        def open(self) -> None:
+            pass
+
+        def read_dropped(self) -> int:
+            return 0
+
+        def run_loop(self, stop_event, on_event) -> None:
+            for ev in self._events:
+                on_event(ev)
+            stop_event.wait(timeout=0.05)
+
+        def close(self) -> None:
+            pass
+
+    cfg = CaptureConfig(
+        dev="1.12",
+        max_buffer=50_000,
+        max_buffer_bytes=10_000,  # fits ~3 packets of ~3256B each
+        reorder_window_ms=1.0,
+        enable_pnp=False,
+        lock_path=tmp_path / "budget.lock",
+    )
+    session = CaptureSession(
+        cfg,
+        device_scanner=lambda: [target_dev],
+        usb_worker=_FakeWorker(usb_events),
+        scsi_worker=_FakeWorker([]),
+    )
+    session.start()
+    session.wait_until_stopped(timeout=0.05)
+    stats = session.stop()
+
+    assert stats.total_packets == 10
+    kept = session.snapshot()
+    assert 1 <= len(kept) <= 3
+    assert kept[-1].seq == 10
+
+
+

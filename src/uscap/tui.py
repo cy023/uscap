@@ -114,6 +114,9 @@ class UscapApp(App[None]):
     OVERFLOW_REBUILD_INTERVAL_SEC: float = 0.25
     MAX_TABLE_ROWS: int = 5_000
     MAX_BUFFER_PACKETS: int = 50_000
+    MAX_BUFFER_BYTES: int = 128 * 1024 * 1024
+    INSPECTOR_PREVIEW_BYTES: int = 4_096
+    SEARCH_HEX_PREFIX_BYTES: int = 256
     _SMALL_PRUNE_THRESHOLD: int = 10
 
     CSS = """
@@ -255,6 +258,7 @@ class UscapApp(App[None]):
         Binding("l", "cycle_layer", "Layer"),
         Binding("u", "toggle_time_unit", "Unit"),
         Binding("i", "toggle_inspector", "Inspector"),
+        Binding("v", "toggle_full_hex", "Full Hex", show=False),
         Binding("y", "copy_hex", "Copy Hex"),
         Binding("e", "toggle_errors_only", "Err Only"),
         Binding("a", "enable_all_phases", "All", show=False),
@@ -284,7 +288,7 @@ class UscapApp(App[None]):
         initial_dev: str | None = None,
         replay_path: Path | None = None,
         export_dir: Path = Path("/tmp"),
-        snaplen: int = 64,
+        snaplen: int | None = None,
     ) -> None:
         super().__init__()
         self._session_factory = session_factory or CaptureSession
@@ -312,6 +316,7 @@ class UscapApp(App[None]):
         self._pending_lock = threading.Lock()
         self._pending: deque[UnifiedPacket] = deque(maxlen=self.MAX_BUFFER_PACKETS)
         self._packets: deque[UnifiedPacket] = deque(maxlen=self.MAX_BUFFER_PACKETS)
+        self._packets_bytes: int = 0
         self._packets_by_seq: dict[int, UnifiedPacket] = {}
         self._table_row_keys: deque[str] = deque()
         self._visible_packets: deque[UnifiedPacket] = deque()
@@ -320,6 +325,7 @@ class UscapApp(App[None]):
         self._deferred_new_count: int = 0
         self._last_bulk_rebuild: float = 0.0
         self._skip_scroll_check: bool = False
+        self._inspector_full_hex: bool = False
         self._selected_packet: UnifiedPacket | None = None
 
         self._total_packets = 0
@@ -403,6 +409,25 @@ class UscapApp(App[None]):
         with self._pending_lock:
             self._pending.append(pkt)
 
+    def _append_packet_to_ring(self, pkt: UnifiedPacket) -> None:
+        """Append packet into bounded count + byte-budget ring buffer (O(1) amortized)."""
+        weight = len(pkt.raw_hex) + len(pkt.desc) + 256
+        if len(self._packets) == self._packets.maxlen and self._packets:
+            evicted = self._packets[0]
+            self._packets_bytes -= len(evicted.raw_hex) + len(evicted.desc) + 256
+            self._packets_by_seq.pop(evicted.seq, None)
+        self._packets.append(pkt)
+        self._packets_bytes += weight
+        self._packets_by_seq[pkt.seq] = pkt
+        while (
+            self.MAX_BUFFER_BYTES > 0
+            and self._packets_bytes > self.MAX_BUFFER_BYTES
+            and len(self._packets) > 1
+        ):
+            evicted = self._packets.popleft()
+            self._packets_bytes -= len(evicted.raw_hex) + len(evicted.desc) + 256
+            self._packets_by_seq.pop(evicted.seq, None)
+
     def _load_replay_file(self, path: Path) -> None:
         self._replay_mode = True
         self._autoscroll = False
@@ -423,8 +448,7 @@ class UscapApp(App[None]):
                     if not line:
                         continue
                     pkt = fmt.parse_line(line)
-                    self._packets.append(pkt)
-                    self._packets_by_seq[pkt.seq] = pkt
+                    self._append_packet_to_ring(pkt)
                     self._total_packets += 1
                     if pkt.is_error:
                         self._error_count += 1
@@ -511,8 +535,9 @@ class UscapApp(App[None]):
             return False
         if self._search_query:
             needle = self._search_query.lower()
+            hex_prefix = pkt.raw_hex[: self.SEARCH_HEX_PREFIX_BYTES * 3]
             haystack = (
-                f"{pkt.desc} {pkt.raw_hex} {pkt.ep or ''} "
+                f"{pkt.desc} {hex_prefix} {pkt.ep or ''} "
                 f"{pkt.tag if pkt.tag is not None else ''} {pkt.phase.value} {pkt.dev}"
             ).lower()
             if needle not in haystack:
@@ -651,11 +676,7 @@ class UscapApp(App[None]):
         if batch:
             matched: list[UnifiedPacket] = []
             for pkt in batch:
-                if len(self._packets) == self._packets.maxlen and self._packets:
-                    evicted = self._packets[0]
-                    self._packets_by_seq.pop(evicted.seq, None)
-                self._packets.append(pkt)
-                self._packets_by_seq[pkt.seq] = pkt
+                self._append_packet_to_ring(pkt)
                 self._total_packets += 1
                 self._rate_window_count += 1
                 if pkt.is_error:
@@ -800,6 +821,8 @@ class UscapApp(App[None]):
         )
 
     def _update_inspector(self, pkt: UnifiedPacket | None) -> None:
+        if pkt is not self._selected_packet:
+            self._inspector_full_hex = False
         self._selected_packet = pkt
         hex_widget = self.query_one("#hex-inspector", Static)
         detail_widget = self.query_one("#detail-inspector", Static)
@@ -808,15 +831,29 @@ class UscapApp(App[None]):
             detail_widget.update("Decoded protocol fields will appear here.")
             return
 
-        shown_len = len(pkt.raw_hex.split()) if pkt.raw_hex else 0
-        trunc_note = (
-            f" [yellow](truncated to {shown_len}B by snaplen)[/yellow]"
-            if pkt.full_len > shown_len and shown_len > 0
-            else ""
+        stripped_hex = pkt.raw_hex.strip()
+        shown_len = (len(stripped_hex) + 1) // 3 if stripped_hex else 0
+        is_preview = (
+            shown_len > self.INSPECTOR_PREVIEW_BYTES and not self._inspector_full_hex
         )
-        dump = escape(format_hex_ascii_dump(pkt.raw_hex))
+        notes: list[str] = []
+        if pkt.full_len > shown_len and shown_len > 0:
+            notes.append(f"[yellow](captured {shown_len}B/{pkt.full_len}B)[/yellow]")
+        if is_preview:
+            notes.append(
+                f"[yellow](preview {self.INSPECTOR_PREVIEW_BYTES}B/{shown_len}B — v: full)[/yellow]"
+            )
+            dump = escape(
+                format_hex_ascii_dump(pkt.raw_hex, max_bytes=self.INSPECTOR_PREVIEW_BYTES)
+            )
+        else:
+            if shown_len > self.INSPECTOR_PREVIEW_BYTES:
+                notes.append("[green](full — v: preview)[/green]")
+            dump = escape(format_hex_ascii_dump(pkt.raw_hex))
+
+        note_str = f" {' '.join(notes)}" if notes else ""
         hex_widget.update(
-            f"[bold cyan]Payload[/bold cyan] ({pkt.full_len}B){trunc_note}  [dim](y: copy)[/dim]\n"
+            f"[bold cyan]Payload[/bold cyan] ({pkt.full_len}B){note_str}  [dim](y: copy)[/dim]\n"
             f"{dump}"
         )
 
@@ -1016,6 +1053,18 @@ class UscapApp(App[None]):
         self._notice = "Inspector shown." if inspector.display else "Inspector collapsed."
         self._update_status_bar()
 
+    def action_toggle_full_hex(self) -> None:
+        if self._selected_packet is None:
+            return
+        self._inspector_full_hex = not self._inspector_full_hex
+        self._update_inspector(self._selected_packet)
+        self._notice = (
+            "Inspector showing full hex payload."
+            if self._inspector_full_hex
+            else f"Inspector showing {self.INSPECTOR_PREVIEW_BYTES}B preview."
+        )
+        self._update_status_bar()
+
     def action_copy_hex(self) -> None:
         pkt = self._selected_packet
         if pkt is None:
@@ -1089,6 +1138,7 @@ class UscapApp(App[None]):
         with self._pending_lock:
             self._pending.clear()
         self._packets.clear()
+        self._packets_bytes = 0
         self._packets_by_seq.clear()
         self._table_row_keys.clear()
         self._visible_packets.clear()
@@ -1176,7 +1226,7 @@ class UscapApp(App[None]):
 
 def run_tui(
     dev: str | None = None,
-    snaplen: int = 64,
+    snaplen: int | None = None,
     open_path: Path | None = None,
 ) -> None:
     """Launch the interactive Textual TUI (live capture or offline .jsonl replay)."""

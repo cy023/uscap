@@ -17,29 +17,50 @@ def format_hex_grouped(
     full_len: int | None = None,
 ) -> str:
     """Group space-separated hex bytes in 4-byte blocks with '...' on truncation."""
-    tokens = [t.lower() for t in raw_hex.split() if t]
-    if not tokens:
+    if not raw_hex:
+        return ""
+    parts = raw_hex.split(None, max_bytes + 1)
+    if not parts:
         return ""
 
     truncated = False
-    if len(tokens) > max_bytes:
-        tokens = tokens[:max_bytes]
+    if len(parts) > max_bytes:
+        tokens = [t.lower() for t in parts[:max_bytes]]
         truncated = True
-    elif full_len is not None and full_len > len(tokens):
-        truncated = True
+    else:
+        tokens = [t.lower() for t in parts]
+        if full_len is not None and full_len > len(tokens):
+            truncated = True
 
     groups = [" ".join(tokens[i : i + 4]) for i in range(0, len(tokens), 4)]
     out = "  ".join(groups)
     return f"{out} ..." if truncated else out
 
 
-def format_hex_ascii_dump(raw_hex: str, *, width: int = 16) -> str:
+def format_hex_ascii_dump(
+    raw_hex: str,
+    *,
+    width: int = 16,
+    max_bytes: int | None = None,
+) -> str:
     """Render an offset + hex + printable ASCII dump for TUI and CLI inspection."""
-    tokens = [t.lower() for t in raw_hex.split() if t]
-    if not tokens:
+    if not raw_hex or not raw_hex.strip():
         return "(no payload bytes)"
 
-    raw_bytes = bytes(int(t, 16) for t in tokens)
+    if max_bytes is not None:
+        if max_bytes <= 0:
+            return "(no payload bytes)"
+        parts = raw_hex.split(None, max_bytes)
+        hex_source = " ".join(parts[:max_bytes])
+    else:
+        hex_source = raw_hex
+
+    raw_bytes = bytes.fromhex(hex_source)
+    if not raw_bytes:
+        return "(no payload bytes)"
+
+    offset_width = 6 if len(raw_bytes) > 0x10000 else 4
+    max_hex_width = width * 3 - 1 + max(0, (width - 1) // 4)
     lines: list[str] = []
     for offset in range(0, len(raw_bytes), width):
         chunk = raw_bytes[offset : offset + width]
@@ -49,10 +70,8 @@ def format_hex_ascii_dump(raw_hex: str, *, width: int = 16) -> str:
                 hex_parts.append("")
             hex_parts.append(f"{b:02x}")
         hex_str = " ".join(hex_parts)
-        # Max hex width for `width` bytes with extra space every 4 bytes
-        max_hex_width = width * 3 - 1 + max(0, (width - 1) // 4)
         ascii_str = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
-        lines.append(f"{offset:04x}:  {hex_str:<{max_hex_width}}  |{ascii_str}|")
+        lines.append(f"{offset:0{offset_width}x}:  {hex_str:<{max_hex_width}}  |{ascii_str}|")
     return "\n".join(lines)
 
 

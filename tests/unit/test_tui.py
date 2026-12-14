@@ -665,3 +665,79 @@ async def test_tui_dropdown_overlay_has_border_and_buttons_show_clear_states(
         assert app.focused is table
 
 
+async def test_tui_full_payload_inspector_preview_toggle_and_byte_budget(
+    tmp_path: Path,
+) -> None:
+    sessions: list[_MockSession] = []
+
+    def factory(cfg: CaptureConfig) -> _MockSession:
+        sess = _MockSession(cfg)
+        sessions.append(sess)
+        return sess
+
+    copied: list[str] = []
+    app = UscapApp(
+        session_factory=factory,  # type: ignore[arg-type]
+        device_scanner=lambda: [_mock_device()],
+        initial_dev="1.12",
+        export_dir=tmp_path,
+    )
+    assert app._snaplen is None  # Default is full payload
+    app.INSPECTOR_PREVIEW_BYTES = 256
+    app.MAX_BUFFER_BYTES = 12_000
+    app.copy_to_clipboard = lambda text: copied.append(text)  # type: ignore[method-assign]
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        sess = sessions[0]
+        assert sess.config.snaplen is None
+
+        # Emit 6 packets of 1024 bytes each (~3071 chars raw_hex -> ~3.3KB each; budget keeps <= 3)
+        big_hex = bytes(i & 0xFF for i in range(1024)).hex(" ")
+        for i in range(1, 7):
+            sess.emit(
+                UnifiedPacket(
+                    seq=i,
+                    ts_us=1_000 + i * 100,
+                    rel_us=float(i * 100),
+                    delta_us=100.0,
+                    layer="USB",
+                    dev="1.12",
+                    ep="EP1 IN",
+                    phase=Phase.IN,
+                    raw_hex=big_hex,
+                    full_len=1024,
+                    desc="IN (1024B)",
+                )
+            )
+
+        await asyncio.sleep(0.12)
+        await pilot.pause()
+
+        # Byte-budget ring buffer evicted oldest packets cleanly
+        assert len(app._packets) <= 3
+        assert 6 in app._packets_by_seq
+        assert 1 not in app._packets_by_seq
+
+        # Inspector defaults to 256B preview (offset 00f0 present, 03f0 omitted)
+        hex_text = str(app.query_one("#hex-inspector", Static).render())
+        assert "preview 256B/1024B" in hex_text
+        assert "00f0:" in hex_text
+        assert "03f0:" not in hex_text
+
+        # Press 'v' -> expands full 1024B hex dump (offset 03f0 now visible)
+        await pilot.press("v")
+        await pilot.pause()
+        full_hex_text = str(app.query_one("#hex-inspector", Static).render())
+        assert "full — v: preview" in full_hex_text
+        assert "03f0:" in full_hex_text
+
+        # Press 'y' -> copies full 1024B raw_hex to clipboard
+        await pilot.press("y")
+        await pilot.pause()
+        assert copied == [big_hex]
+
+
+

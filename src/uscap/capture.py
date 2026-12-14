@@ -34,6 +34,7 @@ from uscap.parser import (
     format_endpoint,
     parse_hex_bytes,
 )
+from uscap.setup_env import SetupError, ensure_root_runtime_ready
 
 
 @dataclass(slots=True)
@@ -816,12 +817,13 @@ class UsbmonKernelReader:
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"USB capture device '{dev_path}' not found. "
-                "Load usbmon and configure permissions with: sudo ./scripts/setup_env.sh"
+                "Initialize usbmon and permissions with: sudo \"$(command -v uscap)\" setup"
             ) from exc
         except PermissionError as exc:
             raise RuntimeError(
                 f"Permission denied opening '{dev_path}'. "
-                "Run 'sudo ./scripts/setup_env.sh --user $USER' and re-login (or newgrp uscap)."
+                "Run 'sudo \"$(command -v uscap)\" setup' and re-login (or newgrp uscap), "
+                "or run with sudo for a one-off capture."
             ) from exc
 
         try:
@@ -1196,7 +1198,8 @@ class FtraceScsiReader:
         if not self.trace_dir.is_dir() or not pipe_path.exists():
             raise CaptureError(
                 f"Isolated tracefs instance '{self.trace_dir}' not found. "
-                "Initialize it first with: sudo ./scripts/setup_env.sh --user $USER"
+                "Initialize it with: sudo \"$(command -v uscap)\" setup "
+                "(or run capture with sudo for automatic one-off setup)."
             )
 
         try:
@@ -1211,7 +1214,8 @@ class FtraceScsiReader:
             self._disable_tracing()
             raise CaptureError(
                 f"Permission denied accessing '{self.trace_dir}'. "
-                "Run 'sudo ./scripts/setup_env.sh --user $USER' and re-login (or newgrp uscap)."
+                "Run 'sudo \"$(command -v uscap)\" setup' and re-login (or newgrp uscap), "
+                "or run with sudo for a one-off capture."
             ) from exc
         except OSError as exc:
             self._disable_tracing()
@@ -1469,12 +1473,22 @@ class CaptureSession:
         usb_worker: _UsbWorkerProto | None = None,
         scsi_worker: _ScsiWorkerProto | None = None,
         pnp_worker: _PnpWorkerProto | None = None,
+        root_bootstrap: Callable[[Path | None], bool] | None = None,
     ) -> None:
         self.config = config
         self._scanner = device_scanner
         self._custom_usb = usb_worker
         self._custom_scsi = scsi_worker
         self._custom_pnp = pnp_worker
+        self._root_bootstrap = (
+            root_bootstrap
+            if root_bootstrap is not None
+            else (
+                ensure_root_runtime_ready
+                if (usb_worker is None and scsi_worker is None)
+                else None
+            )
+        )
 
         self.target_device: StorageDevice | None = None
         self.target_lun: str | None = None
@@ -1530,6 +1544,14 @@ class CaptureSession:
         self._acquire_flock()
 
         try:
+            # 2.5. Zero-setup convenience: when running directly as root, auto-bootstrap
+            # usbmon + isolated tracefs instance if not yet initialized.
+            if self._root_bootstrap is not None:
+                try:
+                    self._root_bootstrap(self.config.trace_dir)
+                except SetupError as exc:
+                    raise CaptureError(str(exc)) from exc
+
             # 3. Prepare workers (strict dual-layer: BOTH usbmon and ftrace required)
             target_lun_num = (
                 int(self.target_lun.split(":")[-1]) if self.target_lun is not None else None

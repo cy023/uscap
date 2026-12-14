@@ -16,6 +16,12 @@ from uscap.device import scan_storage_devices
 from uscap.formatter import JsonlFormatter, TableFormatter
 from uscap.models import Phase, UnifiedPacket
 from uscap.parser import auto_decode, decode_usb_errno, parse_hex_bytes
+from uscap.setup_env import (
+    SetupError,
+    collect_status,
+    setup_environment,
+    teardown_environment,
+)
 
 app = typer.Typer(
     name="uscap",
@@ -307,3 +313,86 @@ def mcp_command() -> None:
     from uscap.mcp_server import run_mcp_server
 
     run_mcp_server()
+
+
+@app.command("setup")
+def setup_command(
+    user: str | None = typer.Option(
+        None,
+        "--user",
+        "-u",
+        help="Add specified user to the 'uscap' group (defaults to $SUDO_USER).",
+    ),
+    no_udev: bool = typer.Option(
+        False,
+        "--no-udev",
+        help="Skip writing /etc/udev/rules.d/99-uscap.rules.",
+    ),
+    persist: bool = typer.Option(
+        False,
+        "--persist",
+        help=(
+            "Install /etc/modules-load.d/uscap.conf and a systemd oneshot unit "
+            "so setup survives reboots."
+        ),
+    ),
+    status: bool = typer.Option(
+        False,
+        "--status",
+        help="Read-only diagnostic check (does not require root).",
+    ),
+    teardown: bool = typer.Option(
+        False,
+        "--teardown",
+        help=(
+            "Disable and remove the isolated tracefs instance "
+            "and any installed boot persistence files."
+        ),
+    ),
+) -> None:
+    """Initialize kernel tracing (usbmon + isolated tracefs) and non-root permissions."""
+    if status and teardown:
+        console.print("[red]Cannot combine --status and --teardown.[/red]")
+        raise typer.Exit(code=2)
+
+    if status:
+        console.print("[bold]=== uscap Environment Status ===[/bold]")
+        checks = collect_status()
+        style_map = {
+            "OK": "green",
+            "WARN": "yellow",
+            "MISS": "bold red",
+            "INFO": "dim",
+        }
+        has_miss = False
+        for chk in checks:
+            if chk.level == "MISS":
+                has_miss = True
+            st = style_map[chk.level]
+            console.print(f"[{st}][{chk.level:<4}][/{st}] {chk.message}")
+        if has_miss:
+            raise typer.Exit(code=1)
+        return
+
+    try:
+        if teardown:
+            messages = teardown_environment()
+        else:
+            messages = setup_environment(
+                user=user,
+                install_udev=not no_udev,
+                persist=persist,
+            )
+    except SetupError as exc:
+        console.print(f"[bold red]Setup failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    for msg in messages:
+        if msg.startswith("[OK]"):
+            console.print(f"[green]{msg}[/green]")
+        elif msg.startswith("[WARN]"):
+            console.print(f"[yellow]{msg}[/yellow]")
+        elif msg.startswith("[NOTE]"):
+            console.print(f"[cyan]{msg}[/cyan]")
+        else:
+            console.print(f"[dim]{msg}[/dim]")

@@ -2,6 +2,7 @@
 set -euo pipefail
 
 # uscap kernel tracing & permission setup script (idempotent, isolated tracefs instance).
+# Standalone bash fallback for `uscap setup` (for boot persistence, use `sudo uscap setup --persist`).
 # Never modifies global trace_clock or global events/scsi/*, and installs no systemd service.
 
 GROUP_NAME="uscap"

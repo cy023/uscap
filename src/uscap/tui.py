@@ -12,12 +12,19 @@ from typing import Literal
 
 from rich.markup import escape
 from rich.text import Text
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, DataTable, Footer, Header, Input, Select, Static
 
-from uscap.capture import CaptureConfig, CaptureError, CaptureSession, open_secure_file
+from uscap.capture import (
+    CaptureConfig,
+    CaptureError,
+    CaptureSession,
+    CaptureStats,
+    open_secure_file,
+)
 from uscap.device import scan_storage_devices
 from uscap.formatter import (
     JsonlFormatter,
@@ -73,13 +80,24 @@ def format_duration_us(value_us: float, *, smart: bool = True) -> str:
     return f"{value_us / 1_000_000.0:.3f}s"
 
 
+class _PacketTable(DataTable):
+    """DataTable subclass that pauses Follow immediately on upward mouse-wheel scroll."""
+
+    def _on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        if not (event.ctrl or event.shift) and isinstance(self.app, UscapApp):
+            self.app._pause_autoscroll()
+        super()._on_mouse_scroll_up(event)
+
+
 class UscapApp(App[None]):
     """Non-blocking compact Textual TUI for live dual-layer USB + SCSI inspection & replay."""
 
     TITLE = "uscap — USB + SCSI Dual-Layer Capture"
     BATCH_INTERVAL_SEC: float = 0.075
+    OVERFLOW_REBUILD_INTERVAL_SEC: float = 0.25
     MAX_TABLE_ROWS: int = 5_000
     MAX_BUFFER_PACKETS: int = 50_000
+    _SMALL_PRUNE_THRESHOLD: int = 10
 
     CSS = """
     #control-bar {
@@ -194,6 +212,7 @@ class UscapApp(App[None]):
         self._selected_dev: str | None = None
         self._session: CaptureSession | None = None
         self._capturing: bool = False
+        self._stopping: bool = False
         self._replay_mode: bool = replay_path is not None
 
         self._layer_filter: LayerFilter = "ALL"
@@ -209,7 +228,12 @@ class UscapApp(App[None]):
         self._packets: deque[UnifiedPacket] = deque(maxlen=self.MAX_BUFFER_PACKETS)
         self._packets_by_seq: dict[int, UnifiedPacket] = {}
         self._table_row_keys: deque[str] = deque()
-        self._visible_packets: list[UnifiedPacket] = []
+        self._visible_packets: deque[UnifiedPacket] = deque()
+        self._latest_matching: deque[UnifiedPacket] = deque()
+        self._table_dirty: bool = False
+        self._deferred_new_count: int = 0
+        self._last_bulk_rebuild: float = 0.0
+        self._skip_scroll_check: bool = False
         self._selected_packet: UnifiedPacket | None = None
 
         self._total_packets = 0
@@ -254,7 +278,7 @@ class UscapApp(App[None]):
             compact=True,
             disabled=True,
         )
-        yield DataTable(id="packet-table", cursor_type="row", zebra_stripes=True)
+        yield _PacketTable(id="packet-table", cursor_type="row", zebra_stripes=True)
         with Horizontal(id="inspector"):
             with VerticalScroll(id="hex-pane"):
                 yield Static("Select a packet row to inspect Hex + ASCII dump.", id="hex-inspector")
@@ -364,6 +388,10 @@ class UscapApp(App[None]):
             btn.label = "Replay"
             btn.variant = "default"
             btn.disabled = True
+        elif self._stopping:
+            btn.label = "Stopping..."
+            btn.variant = "warning"
+            btn.disabled = True
         elif self._capturing:
             btn.label = "Stop"
             btn.variant = "error"
@@ -435,6 +463,67 @@ class UscapApp(App[None]):
             Text(delta_str, style="dim"),
         )
 
+    def _render_latest_window(self, table: DataTable) -> None:
+        """Replace DataTable contents with the bounded latest matching window in one pass."""
+        window = list(self._latest_matching)[-self.MAX_TABLE_ROWS :]
+        table.clear()
+        self._table_row_keys.clear()
+        self._visible_packets = deque(window)
+        for pkt in window:
+            row_key = str(pkt.seq)
+            table.add_row(*self._row_cells(pkt), key=row_key)
+            self._table_row_keys.append(row_key)
+        self._table_dirty = False
+        self._deferred_new_count = 0
+        self._last_bulk_rebuild = time.monotonic()
+
+    def _follow_bottom(self, table: DataTable) -> None:
+        if table.row_count > 0:
+            self._skip_scroll_check = True
+            table.move_cursor(row=table.row_count - 1, animate=False, scroll=True)
+            table.scroll_end(animate=False, immediate=True)
+
+    def _pause_autoscroll(self) -> None:
+        if not self._autoscroll:
+            return
+        self._autoscroll = False
+        self._notice = "Follow paused while scrolling (press 'f' to resume)."
+        self._update_status_bar()
+
+    def _start_async_stop(self, session: CaptureSession, *, reason: str) -> None:
+        """Stop CaptureSession off the Textual event loop so thread joins never freeze UI."""
+        self._session = None
+        self._capturing = False
+        self._stopping = True
+        self._notice = "Stopping capture..."
+        self._sync_start_button()
+        self._update_status_bar()
+
+        def _worker() -> None:
+            try:
+                final_stats = session.stop()
+            except Exception:
+                final_stats = CaptureStats()
+            try:
+                self.call_from_thread(self._on_session_stopped, final_stats, reason)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=_worker, name="uscap-tui-stop", daemon=True).start()
+
+    def _on_session_stopped(self, final_stats: CaptureStats, reason: str) -> None:
+        if not self.is_mounted:
+            return
+        self._dropped_packets = final_stats.dropped_packets
+        self._stopping = False
+        if final_stats.stopped_by_pnp_remove:
+            self._notice = "STOPPED (target PNP remove)"
+        else:
+            self._notice = reason
+        self._sync_start_button()
+        # Flush any trailing packets (e.g. orphan pending submits) emitted during stop()
+        self._flush_pending_packets()
+
     def _flush_pending_packets(self) -> None:
         """Periodic 75ms batch flush from pending queue into DataTable (Invariant #5)."""
         if not self.is_mounted:
@@ -444,9 +533,21 @@ class UscapApp(App[None]):
             while self._pending:
                 batch.append(self._pending.popleft())
 
+        now = time.monotonic()
+        table = self.query_one("#packet-table", DataTable)
+
+        # Detect manual scrollbar drag upward between ticks before appending new rows
+        if self._skip_scroll_check:
+            self._skip_scroll_check = False
+        elif (
+            self._autoscroll
+            and table.max_scroll_y > 0
+            and table.scroll_y < table.max_scroll_y - 1
+        ):
+            self._pause_autoscroll()
+
         if batch:
-            table = self.query_one("#packet-table", DataTable)
-            added = 0
+            matched: list[UnifiedPacket] = []
             for pkt in batch:
                 if len(self._packets) == self._packets.maxlen and self._packets:
                     evicted = self._packets[0]
@@ -459,39 +560,66 @@ class UscapApp(App[None]):
                     self._error_count += 1
 
                 if self._packet_matches_filter(pkt):
-                    row_key = str(pkt.seq)
-                    table.add_row(*self._row_cells(pkt), key=row_key)
-                    self._table_row_keys.append(row_key)
-                    self._visible_packets.append(pkt)
-                    added += 1
+                    matched.append(pkt)
+                    self._latest_matching.append(pkt)
+                    while len(self._latest_matching) > self.MAX_TABLE_ROWS:
+                        self._latest_matching.popleft()
+
+            if matched:
+                projected = table.row_count + len(matched)
+                excess = projected - self.MAX_TABLE_ROWS
+                if excess <= 0:
+                    for pkt in matched:
+                        row_key = str(pkt.seq)
+                        table.add_row(*self._row_cells(pkt), key=row_key)
+                        self._table_row_keys.append(row_key)
+                        self._visible_packets.append(pkt)
+                    if self._autoscroll:
+                        self._follow_bottom(table)
+                elif not self._autoscroll:
+                    # Keep the user's scrolled viewport rock-steady while continuing capture
+                    self._table_dirty = True
+                    self._deferred_new_count += len(matched)
+                elif (
+                    excess <= self._SMALL_PRUNE_THRESHOLD
+                    and len(matched) <= self._SMALL_PRUNE_THRESHOLD
+                ):
+                    for pkt in matched:
+                        row_key = str(pkt.seq)
+                        table.add_row(*self._row_cells(pkt), key=row_key)
+                        self._table_row_keys.append(row_key)
+                        self._visible_packets.append(pkt)
                     while len(self._table_row_keys) > self.MAX_TABLE_ROWS:
                         old_key = self._table_row_keys.popleft()
                         if self._visible_packets:
-                            self._visible_packets.pop(0)
+                            self._visible_packets.popleft()
                         try:
                             table.remove_row(old_key)
                         except Exception:
                             pass
+                    self._follow_bottom(table)
+                elif now - self._last_bulk_rebuild >= self.OVERFLOW_REBUILD_INTERVAL_SEC:
+                    # Avoid O(N^2) per-row remove_row() storms under heavy USB bursts
+                    self._render_latest_window(table)
+                    self._follow_bottom(table)
+                else:
+                    self._table_dirty = True
+                    self._deferred_new_count += len(matched)
+        elif (
+            self._table_dirty
+            and self._autoscroll
+            and (now - self._last_bulk_rebuild >= self.OVERFLOW_REBUILD_INTERVAL_SEC)
+        ):
+            self._render_latest_window(table)
+            self._follow_bottom(table)
 
-            if added > 0 and self._autoscroll:
-                table.move_cursor(row=max(0, table.row_count - 1))
-
-        # Check live session stats & graceful PNP remove auto-stop
+        # Check live session stats & graceful PNP remove auto-stop (non-blocking)
         if self._capturing and self._session is not None:
             stats = self._session.stats()
             self._dropped_packets = stats.dropped_packets
             if not self._session.is_running():
-                final_stats = self._session.stop()
-                self._dropped_packets = final_stats.dropped_packets
-                self._session = None
-                self._capturing = False
-                if final_stats.stopped_by_pnp_remove:
-                    self._notice = "STOPPED (target PNP remove)"
-                else:
-                    self._notice = "Capture stopped."
-                self._sync_start_button()
+                self._start_async_stop(self._session, reason="Capture stopped.")
 
-        now = time.monotonic()
         elapsed = now - self._rate_window_start
         if elapsed >= 0.5:
             self._pkt_rate = self._rate_window_count / elapsed
@@ -502,17 +630,12 @@ class UscapApp(App[None]):
 
     def _rebuild_table(self) -> None:
         table = self.query_one("#packet-table", DataTable)
-        table.clear()
-        self._table_row_keys.clear()
         matching = [p for p in self._packets if self._packet_matches_filter(p)]
         window = matching[-self.MAX_TABLE_ROWS :]
-        self._visible_packets = list(window)
-        for pkt in window:
-            row_key = str(pkt.seq)
-            table.add_row(*self._row_cells(pkt), key=row_key)
-            self._table_row_keys.append(row_key)
-        if self._autoscroll and table.row_count > 0:
-            table.move_cursor(row=table.row_count - 1)
+        self._latest_matching = deque(window)
+        self._render_latest_window(table)
+        if self._autoscroll:
+            self._follow_bottom(table)
 
     def _update_phase_buttons(self) -> None:
         layer_btn = self.query_one("#btn-layer", Button)
@@ -536,10 +659,18 @@ class UscapApp(App[None]):
         if self._replay_mode:
             state = "REPLAY"
             target = self._replay_path.name if self._replay_path else "-"
+        elif self._stopping:
+            state = "STOPPING"
+            target = self._selected_dev or "-"
         else:
             state = "CAPTURING" if self._capturing else "IDLE"
             target = self._selected_dev or "-"
         scroll = "ON" if self._autoscroll else "OFF"
+        deferred_tag = (
+            f" (+{self._deferred_new_count} new)"
+            if (not self._autoscroll and self._deferred_new_count > 0)
+            else ""
+        )
         unit = "auto" if self._smart_time else "us"
         err_mode = " | ERR-ONLY" if self._errors_only else ""
         search_tag = f" | /={self._search_query}" if self._search_query else ""
@@ -549,7 +680,7 @@ class UscapApp(App[None]):
                 f"[{state}] {target} | Layer={self._layer_filter} | Unit={unit} | "
                 f"Pkts={self._total_packets} | Err={self._error_count} | "
                 f"Drop={self._dropped_packets} | {self._pkt_rate:.0f}/s | "
-                f"Follow={scroll}{err_mode}{search_tag} | {self._notice}"
+                f"Follow={scroll}{deferred_tag}{err_mode}{search_tag} | {self._notice}"
             )
         )
 
@@ -663,6 +794,14 @@ class UscapApp(App[None]):
                 return
             self._toggle_phase(phase)
 
+    def on_key(self, event: events.Key) -> None:
+        if not self._autoscroll:
+            return
+        if event.key in ("up", "pageup", "home"):
+            table = self.query_one("#packet-table", DataTable)
+            if self.focused is table and table.row_count > 1:
+                self._pause_autoscroll()
+
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.row_key is None or event.row_key.value is None:
             return
@@ -675,6 +814,9 @@ class UscapApp(App[None]):
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.row_key is None or event.row_key.value is None:
             return
+        table = self.query_one("#packet-table", DataTable)
+        if self._autoscroll and event.cursor_row < table.row_count - 1:
+            self._pause_autoscroll()
         try:
             seq = int(str(event.row_key.value))
         except ValueError:
@@ -716,7 +858,9 @@ class UscapApp(App[None]):
             candidates = [idx for idx in error_rows if idx < cur]
             target_row = candidates[-1] if candidates else error_rows[-1]
 
-        table.move_cursor(row=target_row)
+        if self._autoscroll:
+            self._autoscroll = False
+        table.move_cursor(row=target_row, animate=False, scroll=True)
         pkt = self._visible_packets[target_row]
         self._update_inspector(pkt)
         self._notice = f"Jumped to error seq={pkt.seq} ({pkt.phase.value})."
@@ -768,7 +912,7 @@ class UscapApp(App[None]):
     def action_refresh_devices(self) -> None:
         if self._replay_mode:
             return
-        if self._capturing:
+        if self._capturing or self._stopping:
             self._notice = "Stop capture before refreshing devices."
             self._update_status_bar()
             return
@@ -779,12 +923,13 @@ class UscapApp(App[None]):
             self._notice = "Offline replay mode — live capture is disabled."
             self._update_status_bar()
             return
+        if self._stopping:
+            return
 
         if self._capturing:
             if self._session is not None:
-                stats = self._session.stop()
-                self._dropped_packets = stats.dropped_packets
-                self._session = None
+                self._start_async_stop(self._session, reason="Capture stopped.")
+                return
             self._capturing = False
             self._notice = "Capture stopped."
             self._sync_start_button()
@@ -819,6 +964,9 @@ class UscapApp(App[None]):
         self._packets_by_seq.clear()
         self._table_row_keys.clear()
         self._visible_packets.clear()
+        self._latest_matching.clear()
+        self._table_dirty = False
+        self._deferred_new_count = 0
         self._total_packets = 0
         self._error_count = 0
         self.query_one("#packet-table", DataTable).clear()
@@ -869,6 +1017,14 @@ class UscapApp(App[None]):
 
     def action_toggle_autoscroll(self) -> None:
         self._autoscroll = not self._autoscroll
+        if self._autoscroll:
+            table = self.query_one("#packet-table", DataTable)
+            if self._table_dirty:
+                self._render_latest_window(table)
+            self._follow_bottom(table)
+            self._notice = "Follow resumed."
+        else:
+            self._notice = "Follow paused (press 'f' to resume)."
         self._update_status_bar()
 
     def action_toggle_phase_key(self, key: str) -> None:

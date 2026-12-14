@@ -421,3 +421,186 @@ async def test_tui_v1_1_search_layer_error_jump_inspector_copy_and_replay(tmp_pa
         await pilot.press("i")
         await pilot.pause()
         assert inspector.display is True
+
+
+async def test_tui_scroll_up_auto_pauses_follow_and_freezes_viewport_under_burst(
+    tmp_path: Path,
+) -> None:
+    sessions: list[_MockSession] = []
+
+    def factory(cfg: CaptureConfig) -> _MockSession:
+        sess = _MockSession(cfg)
+        sessions.append(sess)
+        return sess
+
+    app = UscapApp(
+        session_factory=factory,  # type: ignore[arg-type]
+        device_scanner=lambda: [_mock_device()],
+        initial_dev="1.12",
+        export_dir=tmp_path,
+    )
+    app.MAX_TABLE_ROWS = 200
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        sess = sessions[0]
+
+        def _emit_range(start: int, end: int) -> None:
+            for i in range(start, end):
+                sess.emit(
+                    UnifiedPacket(
+                        seq=i,
+                        ts_us=10_000 + i * 10,
+                        rel_us=float(i * 10),
+                        delta_us=10.0,
+                        layer="USB",
+                        dev="1.12",
+                        ep="EP1 IN",
+                        phase=Phase.IN,
+                        raw_hex="aa bb cc dd",
+                        full_len=512,
+                        desc="IN (512B)",
+                    )
+                )
+
+        # Fill table to cap (200 rows) with Follow=ON
+        _emit_range(1, 201)
+        await asyncio.sleep(0.12)
+        await pilot.pause()
+        table = app.query_one("#packet-table", DataTable)
+        assert table.row_count == 200
+        assert table.cursor_row == 199
+        assert app._autoscroll is True
+
+        # User scrolls up with keyboard -> Follow auto-pauses immediately
+        await pilot.press("pageup")
+        await pilot.pause()
+        assert app._autoscroll is False
+        saved_cursor = table.cursor_row
+        assert saved_cursor < 199
+
+        # Heavy burst arrives while user is reading -> cursor & viewport must NOT snap to bottom
+        _emit_range(201, 1001)
+        await asyncio.sleep(0.15)
+        await pilot.pause()
+        assert app._autoscroll is False
+        assert table.cursor_row == saved_cursor
+        status_text = str(app.query_one("#status-bar", Static).render())
+        assert "Pkts=1000" in status_text
+        assert "+800 new" in status_text
+
+        # Press 'f' to resume Follow -> flushes latest 200 rows and jumps to bottom
+        await pilot.press("f")
+        await pilot.pause()
+        assert app._autoscroll is True
+        assert table.row_count == 200
+        assert table.cursor_row == 199
+        assert str(table.get_row_at(199)[0]) == "1000"
+
+
+async def test_tui_mouse_wheel_up_pauses_follow_and_slow_pnp_stop_stays_responsive(
+    tmp_path: Path,
+) -> None:
+    import time as _time
+
+    class _SlowStopSession(_MockSession):
+        def stop(self) -> CaptureStats:
+            _time.sleep(0.12)
+            # Emit a trailing orphan pending submit right before returning
+            self.emit(
+                UnifiedPacket(
+                    seq=999,
+                    ts_us=99_000,
+                    rel_us=99_000.0,
+                    delta_us=10.0,
+                    layer="USB",
+                    dev="1.12",
+                    ep="EP1 IN",
+                    phase=Phase.USTS,
+                    raw_hex="",
+                    full_len=512,
+                    desc="[PENDING] URB incomplete on stop",
+                    is_error=True,
+                )
+            )
+            return super().stop()
+
+    sessions: list[_SlowStopSession] = []
+
+    def factory(cfg: CaptureConfig) -> _SlowStopSession:
+        sess = _SlowStopSession(cfg)
+        sessions.append(sess)
+        return sess
+
+    app = UscapApp(
+        session_factory=factory,  # type: ignore[arg-type]
+        device_scanner=lambda: [_mock_device()],
+        initial_dev="1.12",
+        export_dir=tmp_path,
+    )
+    app.MAX_TABLE_ROWS = 500
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        sess = sessions[0]
+
+        # Sustained 10,000-packet flood must not freeze TUI
+        t0 = _time.perf_counter()
+        for i in range(1, 10_001):
+            sess.emit(
+                UnifiedPacket(
+                    seq=i,
+                    ts_us=i * 10,
+                    rel_us=float(i * 10),
+                    delta_us=10.0,
+                    layer="USB",
+                    dev="1.12",
+                    ep="EP1 IN",
+                    phase=Phase.IN,
+                    raw_hex="01 02 03 04",
+                    full_len=512,
+                    desc="IN (512B)",
+                )
+            )
+        await asyncio.sleep(0.32)
+        await pilot.pause()
+        elapsed = _time.perf_counter() - t0
+        assert elapsed < 3.0
+
+        table = app.query_one("#packet-table", DataTable)
+        assert table.row_count == 500
+        assert str(table.get_row_at(499)[0]) == "10000"
+
+        # Mouse wheel scroll up on packet table pauses Follow immediately
+        await pilot.hover("#packet-table")
+        from textual import events
+
+        table.post_message(
+            events.MouseScrollUp(
+                table,
+                x=10,
+                y=5,
+                delta_x=0,
+                delta_y=-1,
+                button=0,
+                shift=False,
+                meta=False,
+                ctrl=False,
+            )
+        )
+        await pilot.pause()
+        assert app._autoscroll is False
+
+        # Trigger PNP remove with slow stop() -> UI finishes cleanly and flushes trailing packet
+        sess.trigger_pnp_remove()
+        await asyncio.sleep(0.35)
+        await pilot.pause()
+        status_text = str(app.query_one("#status-bar", Static).render())
+        assert "PNP remove" in status_text
+        assert app._stopping is False
+        assert 999 in app._packets_by_seq
+

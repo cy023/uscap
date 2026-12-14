@@ -274,3 +274,36 @@ async def test_build_mcp_server_registers_all_6_tools(tmp_path: Path) -> None:
         "query_packets",
         "analyze_scsi_cdb",
     }
+
+
+def test_mcp_streaming_query_handles_overlapping_error_contexts(tmp_path: Path) -> None:
+    packets = [
+        UnifiedPacket(
+            seq=i,
+            ts_us=i * 100,
+            rel_us=float(i * 100),
+            delta_us=100.0,
+            layer="USB",
+            dev="1.12",
+            ep="EP1 IN",
+            phase=Phase.USTS if i in (10, 12) else Phase.IN,
+            raw_hex="aa bb",
+            full_len=2,
+            desc="-32 EPIPE (STALL)" if i in (10, 12) else f"IN #{i}",
+            is_error=i in (10, 12),
+        )
+        for i in range(1, 25)
+    ]
+    svc = UscapMcpService(
+        storage_dir=tmp_path,
+        device_scanner=lambda: [_mock_device()],
+        session_factory=lambda cfg: _FakeMcpSession(cfg, packets),  # type: ignore[arg-type]
+    )
+    res = svc.capture_traffic(dev="1.12", duration=0.01)
+    q = svc.query_packets(res["capture_id"], only_errors=True, context_lines=2)
+    # Errors at seq 10 and 12 with +/-2 context -> seq 8..14 (7 packets total, 2 matched)
+    assert q["total_matched_hits"] == 2
+    assert q["total_with_context"] == 7
+    assert [p["seq"] for p in q["packets"]] == [8, 9, 10, 11, 12, 13, 14]
+    assert [p["seq"] for p in q["packets"] if p["matched"]] == [10, 12]
+

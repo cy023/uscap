@@ -8,6 +8,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -214,39 +215,64 @@ class UscapMcpService:
         limit = max(1, min(int(max_packets), HARD_MAX_PACKETS))
         start_offset = max(0, int(offset))
 
-        records: list[dict[str, Any]] = []
+        # Single-pass streaming with bounded pre-context window: skips json.loads() on
+        # lines ruled out by fast raw-text pre-checks and keeps only matched ± context in RAM.
+        pre_buf: deque[tuple[int, str]] = deque(maxlen=ctx)
+        kept: dict[int, dict[str, Any]] = {}
         matched_indices: set[int] = set()
+        post_remaining = 0
+        line_idx = 0
 
         with open(jsonl_path, encoding="utf-8") as fh:
-            for idx, line in enumerate(fh):
-                line = line.strip()
+            for raw_line in fh:
+                line = raw_line.strip()
                 if not line:
                     continue
-                obj = json.loads(line)
-                records.append(obj)
+                idx = line_idx
+                line_idx += 1
 
-                if only_errors and not obj.get("is_error", False):
-                    continue
-                if phase_filter is not None and obj.get("phase") not in phase_filter:
-                    continue
-                if needle is not None:
-                    haystack = f"{obj.get('desc', '')} {obj.get('raw_hex', '')}".lower()
-                    if needle not in haystack:
-                        continue
-                matched_indices.add(idx)
+                # Fast lossless pre-checks before paying json.loads() cost
+                might_match = True
+                if only_errors and "true" not in line:
+                    might_match = False
+                elif phase_filter is not None and not any(p in line for p in phase_filter):
+                    might_match = False
 
-        expanded_indices: set[int] = set()
-        total_records = len(records)
-        for m_idx in matched_indices:
-            lo = max(0, m_idx - ctx)
-            hi = min(total_records - 1, m_idx + ctx)
-            for i in range(lo, hi + 1):
-                expanded_indices.add(i)
+                is_match = False
+                obj: dict[str, Any] | None = None
+                if might_match:
+                    obj = json.loads(line)
+                    is_match = True
+                    if only_errors and not obj.get("is_error", False):
+                        is_match = False
+                    elif phase_filter is not None and obj.get("phase") not in phase_filter:
+                        is_match = False
+                    elif needle is not None:
+                        haystack = f"{obj.get('desc', '')} {obj.get('raw_hex', '')}".lower()
+                        if needle not in haystack:
+                            is_match = False
 
-        ordered = sorted(expanded_indices)
+                if is_match:
+                    assert obj is not None
+                    matched_indices.add(idx)
+                    # Materialize pre-context lines around this match
+                    for prev_idx, prev_raw in pre_buf:
+                        if prev_idx not in kept:
+                            kept[prev_idx] = json.loads(prev_raw)
+                    kept[idx] = obj
+                    post_remaining = ctx
+                elif post_remaining > 0:
+                    if idx not in kept:
+                        kept[idx] = obj if obj is not None else json.loads(line)
+                    post_remaining -= 1
+
+                if ctx > 0:
+                    pre_buf.append((idx, line))
+
+        ordered = sorted(kept)
         page_indices = ordered[start_offset : start_offset + limit]
         page_packets = [
-            {**records[i], "matched": i in matched_indices}
+            {**kept[i], "matched": i in matched_indices}
             for i in page_indices
         ]
 
@@ -268,7 +294,7 @@ class UscapMcpService:
             info = decode_usb_errno(code)
         else:
             raw_bytes = parse_hex_bytes(hex_str)
-            raw_hex = " ".join(f"{b:02x}" for b in raw_bytes)
+            raw_hex = raw_bytes.hex(" ")
             info = auto_decode(raw_bytes, hint=norm_hint)
         return {
             "kind": info.kind,

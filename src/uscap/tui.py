@@ -67,6 +67,23 @@ KEY_TO_PHASE: dict[str, Phase] = {
 
 _LAYER_CYCLE: tuple[LayerFilter, ...] = ("ALL", "USB", "SCSI")
 
+_PHASE_LAYER: dict[Phase, Literal["USB", "SCSI", "SYS"]] = {
+    Phase.CTL: "USB",
+    Phase.IN: "USB",
+    Phase.OUT: "USB",
+    Phase.ISOC: "USB",
+    Phase.USTS: "USB",
+    Phase.RESET: "USB",
+    Phase.CDB: "SCSI",
+    Phase.SCSI: "SCSI",
+    Phase.SENSE: "SCSI",
+    Phase.SSTS: "SCSI",
+    Phase.OK: "SCSI",
+    Phase.SPSTS: "USB",
+    Phase.ERRNO: "SYS",
+    Phase.PNP: "SYS",
+}
+
 
 def format_duration_us(value_us: float, *, smart: bool = True) -> str:
     """Format microsecond timestamp/delta as human-scaled us/ms/s or raw microseconds."""
@@ -108,11 +125,39 @@ class UscapApp(App[None]):
     }
     #dev-select {
         width: 1fr;
-        min-width: 30;
+        min-width: 24;
+    }
+    #dev-select > SelectCurrent {
+        background: $panel;
+        color: $text;
+        padding: 0 1;
+    }
+    #dev-select:focus > SelectCurrent {
+        background: $boost;
+        color: $text;
+    }
+    #dev-select > SelectOverlay {
+        border: round $accent !important;
+        background: $panel;
+        padding: 0 1;
+        max-height: 12;
+        width: 1fr;
     }
     #control-bar Button {
+        width: auto;
+        min-width: 0;
         margin-left: 1;
-        min-width: 6;
+        padding: 0;
+    }
+    #btn-follow.follow-on {
+        background: $success-darken-1;
+        color: $text;
+        text-style: bold;
+    }
+    #btn-follow.follow-off {
+        background: $surface-darken-2;
+        color: $text-muted;
+        text-style: dim;
     }
     #phase-bar {
         height: 1;
@@ -121,15 +166,56 @@ class UscapApp(App[None]):
         align-vertical: middle;
     }
     .phase-btn {
-        min-width: 4;
+        width: auto;
+        min-width: 0;
         margin-right: 1;
+        padding: 0;
+    }
+    .phase-on {
+        background: $primary;
+        color: $text;
+        text-style: bold;
     }
     .phase-off {
+        background: $surface-darken-2;
+        color: $text-muted;
+        text-style: strike dim;
+        opacity: 0.55;
+    }
+    .phase-layer-muted {
+        background: $surface-darken-2;
+        color: $text-disabled;
+        text-style: dim;
         opacity: 0.40;
     }
+    #btn-errors-only.err-on {
+        background: $error;
+        color: $text;
+        text-style: bold;
+    }
+    #btn-errors-only.err-off {
+        background: $surface-darken-2;
+        color: $text-muted;
+        text-style: dim;
+    }
     #btn-layer {
-        min-width: 6;
+        width: auto;
+        min-width: 4;
         margin-right: 1;
+        padding: 0;
+        text-style: bold;
+    }
+    #btn-layer.layer-all {
+        background: $warning-darken-1;
+        color: $text;
+    }
+    #btn-layer.layer-usb {
+        background: $accent;
+        color: $text;
+    }
+    #btn-layer.layer-scsi {
+        background: $success-darken-1;
+        color: $text;
     }
     #search-input {
         height: 1;
@@ -255,22 +341,22 @@ class UscapApp(App[None]):
                 compact=True,
             )
             yield Button("Refresh", id="btn-refresh", compact=True)
-            yield Button("Start", id="btn-start", variant="success", disabled=True, compact=True)
+            yield Button("▶ Start", id="btn-start", variant="success", disabled=True, compact=True)
+            yield Button("●Follow", id="btn-follow", classes="follow-on", compact=True)
             yield Button("Clear", id="btn-clear", compact=True)
             yield Button("JSONL", id="btn-export-jsonl", compact=True)
             yield Button("TXT", id="btn-export-txt", compact=True)
         with Horizontal(id="phase-bar"):
-            yield Button("ALL", id="btn-layer", variant="warning", compact=True)
+            yield Button("ALL", id="btn-layer", classes="layer-all", compact=True)
             for phase in FILTER_PHASES:
                 yield Button(
                     phase.value,
                     id=f"phase-{phase.name.lower()}",
-                    classes="phase-btn",
-                    variant="primary",
+                    classes="phase-btn phase-on",
                     compact=True,
                 )
             yield Button(
-                "ERR", id="btn-errors-only", classes="phase-btn", variant="default", compact=True
+                "ERR", id="btn-errors-only", classes="phase-btn err-off", compact=True
             )
         yield Input(
             placeholder="Filter packets (desc / hex / tag / ep) — Enter to browse, Esc to clear",
@@ -296,6 +382,8 @@ class UscapApp(App[None]):
             self._load_replay_file(self._replay_path)
         else:
             self._refresh_devices()
+        self._update_phase_buttons()
+        self._sync_follow_button()
         table.focus()
         self._flush_timer = self.set_interval(self.BATCH_INTERVAL_SEC, self._flush_pending_packets)
         self._update_status_bar()
@@ -354,7 +442,8 @@ class UscapApp(App[None]):
         self._devices = self._device_scanner()
         options: list[tuple[str, str]] = []
         for d in self._devices:
-            nodes = "/".join(p for p in (d.sd_node, d.sg_node) if p) or "-"
+            short_nodes = [Path(p).name for p in (d.sd_node, d.sg_node) if p]
+            nodes = "/".join(short_nodes) or "-"
             label = f"{d.dev_id} | {d.vid_pid} | {d.protocol} | {nodes}"
             options.append((label, d.dev_id))
 
@@ -393,13 +482,25 @@ class UscapApp(App[None]):
             btn.variant = "warning"
             btn.disabled = True
         elif self._capturing:
-            btn.label = "Stop"
+            btn.label = "■ Stop"
             btn.variant = "error"
             btn.disabled = False
         else:
-            btn.label = "Start"
+            btn.label = "▶ Start"
             btn.variant = "success"
             btn.disabled = self._selected_dev is None
+
+    def _sync_follow_button(self) -> None:
+        if not self.is_mounted:
+            return
+        btn = self.query_one("#btn-follow", Button)
+        btn.remove_class("follow-on", "follow-off")
+        if self._autoscroll:
+            btn.label = "●Follow"
+            btn.add_class("follow-on")
+        else:
+            btn.label = "○Follow"
+            btn.add_class("follow-off")
 
     def _packet_matches_filter(self, pkt: UnifiedPacket) -> bool:
         if self._errors_only and not pkt.is_error:
@@ -487,6 +588,7 @@ class UscapApp(App[None]):
         if not self._autoscroll:
             return
         self._autoscroll = False
+        self._sync_follow_button()
         self._notice = "Follow paused while scrolling (press 'f' to resume)."
         self._update_status_bar()
 
@@ -640,18 +742,31 @@ class UscapApp(App[None]):
     def _update_phase_buttons(self) -> None:
         layer_btn = self.query_one("#btn-layer", Button)
         layer_btn.label = self._layer_filter
-        layer_btn.variant = "warning" if self._layer_filter == "ALL" else "primary"
+        layer_btn.remove_class("layer-all", "layer-usb", "layer-scsi")
+        layer_btn.add_class(f"layer-{self._layer_filter.lower()}")
 
         for phase in FILTER_PHASES:
             btn = self.query_one(f"#phase-{phase.name.lower()}", Button)
-            if phase in self._enabled_phases:
-                btn.variant = "primary"
-                btn.remove_class("phase-off")
-            else:
-                btn.variant = "default"
+            btn.remove_class("phase-on", "phase-off", "phase-layer-muted")
+            phase_layer = _PHASE_LAYER.get(phase, "SYS")
+            excluded_by_layer = (
+                self._layer_filter != "ALL" and phase_layer != self._layer_filter
+            )
+            if phase not in self._enabled_phases:
                 btn.add_class("phase-off")
+            elif excluded_by_layer:
+                btn.add_class("phase-layer-muted")
+            else:
+                btn.add_class("phase-on")
+
         err_btn = self.query_one("#btn-errors-only", Button)
-        err_btn.variant = "error" if self._errors_only else "default"
+        err_btn.remove_class("err-on", "err-off")
+        if self._errors_only:
+            err_btn.label = "●ERR"
+            err_btn.add_class("err-on")
+        else:
+            err_btn.label = "ERR"
+            err_btn.add_class("err-off")
 
     def _update_status_bar(self) -> None:
         if not self.is_mounted:
@@ -754,6 +869,7 @@ class UscapApp(App[None]):
         else:
             self._selected_dev = str(event.value)
             self._notice = f"Selected device {self._selected_dev}. Press 's' or click Start."
+            self.query_one("#packet-table", DataTable).focus()
         self._sync_start_button()
         self._update_status_bar()
 
@@ -776,6 +892,8 @@ class UscapApp(App[None]):
             self.action_refresh_devices()
         elif bid == "btn-start":
             self.action_toggle_capture()
+        elif bid == "btn-follow":
+            self.action_toggle_autoscroll()
         elif bid == "btn-clear":
             self.action_clear_packets()
         elif bid == "btn-export-jsonl":
@@ -793,6 +911,9 @@ class UscapApp(App[None]):
             except KeyError:
                 return
             self._toggle_phase(phase)
+        # Return focus to table so button :focus highlight never masks new toggle state
+        # and arrow/PgUp/PgDn keys keep scrolling immediately.
+        self.query_one("#packet-table", DataTable).focus()
 
     def on_key(self, event: events.Key) -> None:
         if not self._autoscroll:
@@ -860,6 +981,7 @@ class UscapApp(App[None]):
 
         if self._autoscroll:
             self._autoscroll = False
+            self._sync_follow_button()
         table.move_cursor(row=target_row, animate=False, scroll=True)
         pkt = self._visible_packets[target_row]
         self._update_inspector(pkt)
@@ -914,9 +1036,15 @@ class UscapApp(App[None]):
             return
         if self._capturing or self._stopping:
             self._notice = "Stop capture before refreshing devices."
+            self.notify(self._notice, severity="warning", timeout=2.0)
             self._update_status_bar()
             return
         self._refresh_devices()
+        count = len(self._devices)
+        if count:
+            self.notify(f"Found {count} USB Mass Storage device(s).", timeout=2.0)
+        else:
+            self.notify("No USB Mass Storage devices detected.", severity="warning", timeout=2.0)
 
     def action_toggle_capture(self) -> None:
         if self._replay_mode:
@@ -972,6 +1100,7 @@ class UscapApp(App[None]):
         self.query_one("#packet-table", DataTable).clear()
         self._update_inspector(None)
         self._notice = "Cleared capture view."
+        self.notify(self._notice, timeout=1.5)
         self._update_status_bar()
 
     def _filtered_packets(self) -> list[UnifiedPacket]:
@@ -987,6 +1116,7 @@ class UscapApp(App[None]):
                 fh.write(fmt.format_packet(pkt) + "\n")
         self.last_export_path = out_path
         self._notice = f"Exported {len(packets)} pkts -> {out_path} (0600)"
+        self.notify(f"Exported {len(packets)} pkts -> {out_path.name}", timeout=2.5)
         self._update_status_bar()
 
     def action_export_txt(self) -> None:
@@ -998,6 +1128,7 @@ class UscapApp(App[None]):
             fh.write(fmt.format_table(packets) + "\n")
         self.last_export_path = out_path
         self._notice = f"Exported {len(packets)} pkts -> {out_path} (0600)"
+        self.notify(f"Exported {len(packets)} pkts -> {out_path.name}", timeout=2.5)
         self._update_status_bar()
 
     def action_toggle_errors_only(self) -> None:
@@ -1017,6 +1148,7 @@ class UscapApp(App[None]):
 
     def action_toggle_autoscroll(self) -> None:
         self._autoscroll = not self._autoscroll
+        self._sync_follow_button()
         if self._autoscroll:
             table = self.query_one("#packet-table", DataTable)
             if self._table_dirty:

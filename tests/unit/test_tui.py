@@ -604,3 +604,64 @@ async def test_tui_mouse_wheel_up_pauses_follow_and_slow_pnp_stop_stays_responsi
         assert app._stopping is False
         assert 999 in app._packets_by_seq
 
+
+async def test_tui_dropdown_overlay_has_border_and_buttons_show_clear_states(
+    tmp_path: Path,
+) -> None:
+    from textual.widgets import Select
+
+    app = UscapApp(
+        device_scanner=lambda: [_mock_device()],
+        export_dir=tmp_path,
+    )
+    async with app.run_test(size=(110, 24)) as pilot:
+        await pilot.pause()
+        table = app.query_one("#packet-table", DataTable)
+
+        # Expanded SelectOverlay must preserve a visible rounded border (no borderless overlap)
+        sel = app.query_one("#dev-select", Select)
+        sel.action_show_overlay()
+        await pilot.pause()
+        overlay = sel.query_one("SelectOverlay")
+        assert overlay.styles.border.top[0] == "round"
+        assert overlay.styles.border.left[0] == "round"
+        sel.expanded = False
+        await pilot.pause()
+
+        # Clicking a phase button toggles phase-on -> phase-off and returns focus to table
+        ctl_btn = app.query_one("#phase-ctl", Button)
+        assert ctl_btn.has_class("phase-on")
+        await pilot.click("#phase-ctl")
+        await pilot.pause()
+        assert ctl_btn.has_class("phase-off")
+        assert app.focused is table
+
+        # Cycling Layer to USB dims SCSI phases (phase-layer-muted) while keeping USB phases on
+        in_btn = app.query_one("#phase-in", Button)
+        cdb_btn = app.query_one("#phase-cdb", Button)
+        layer_btn = app.query_one("#btn-layer", Button)
+        await pilot.click("#btn-layer")
+        await pilot.pause()
+        assert str(layer_btn.label) == "USB"
+        assert layer_btn.has_class("layer-usb")
+        assert in_btn.has_class("phase-on")
+        assert cdb_btn.has_class("phase-layer-muted")
+        assert app.focused is table
+
+        # Clicking ERR toggles ERR (err-off) <-> ●ERR (err-on)
+        err_btn = app.query_one("#btn-errors-only", Button)
+        assert str(err_btn.label) == "ERR" and err_btn.has_class("err-off")
+        await pilot.click("#btn-errors-only")
+        await pilot.pause()
+        assert str(err_btn.label) == "●ERR" and err_btn.has_class("err-on")
+        assert app.focused is table
+
+        # Clicking Follow toggles ●Follow (follow-on) <-> ○Follow (follow-off)
+        follow_btn = app.query_one("#btn-follow", Button)
+        assert str(follow_btn.label) == "●Follow" and follow_btn.has_class("follow-on")
+        await pilot.click("#btn-follow")
+        await pilot.pause()
+        assert str(follow_btn.label) == "○Follow" and follow_btn.has_class("follow-off")
+        assert app.focused is table
+
+

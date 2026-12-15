@@ -21,6 +21,9 @@ dev = [
     "pytest-asyncio>=0.24",
     "ruff>=0.6",
 ]
+build = [
+    "pyinstaller>=6.10",
+]
 
 [project.scripts]
 uscap = "uscap.cli:app"

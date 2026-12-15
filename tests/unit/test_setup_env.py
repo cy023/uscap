@@ -316,3 +316,17 @@ def test_cli_setup_status_and_flag_validation(monkeypatch: pytest.MonkeyPatch) -
     res_ok = runner.invoke(app, ["setup", "--status"])
     assert res_ok.exit_code == 0
     assert "usbmon available" in res_ok.stdout
+
+
+def test_resolve_exec_start_uses_executable_directly_when_frozen(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from uscap.setup_env import _resolve_exec_start
+
+    fake_bin = tmp_path / "uscap-linux-x86_64"
+    fake_bin.write_bytes(b"")
+    monkeypatch.setattr("uscap.setup_env.sys.frozen", True, raising=False)
+    monkeypatch.setattr("uscap.setup_env.sys.executable", str(fake_bin))
+
+    assert _resolve_exec_start() == str(fake_bin.resolve())
+

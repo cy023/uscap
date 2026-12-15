@@ -1,0 +1,62 @@
+name: Build Standalone Linux Binary
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    name: Build linux-x86_64 (glibc >= 2.28)
+    runs-on: ubuntu-latest
+    container:
+      # AlmaLinux 8 ships glibc 2.28, making the binary portable across
+      # Ubuntu 20.04/22.04/24.04/26.04, Debian 10+, RHEL/Rocky 8+, and WSL 2.
+      image: almalinux:8
+
+    steps:
+      - name: Install build utilities
+        run: dnf install -y binutils ca-certificates curl git tar
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Create Python 3.12 standalone environment and install build deps
+        run: |
+          uv venv --python 3.12 .build-venv
+          uv pip install --python .build-venv/bin/python -e ".[build]"
+
+      - name: Build and smoke-test single-file binary
+        env:
+          PYTHON: .build-venv/bin/python
+        run: |
+          chmod +x scripts/build_binary.sh
+          ./scripts/build_binary.sh
+          cp dist/uscap dist/uscap-linux-x86_64
+          (cd dist && sha256sum uscap-linux-x86_64 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload standalone binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uscap-linux-x86_64
+          path: |
+            dist/uscap-linux-x86_64
+            dist/SHA256SUMS.txt
+
+      - name: Attach binary to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/uscap-linux-x86_64
+            dist/SHA256SUMS.txt

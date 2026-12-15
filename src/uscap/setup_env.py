@@ -113,6 +113,9 @@ def _write_text_file(path: Path, content: str, *, mode: int | None = None) -> No
 def _resolve_exec_start(uscap_exe: str | None = None) -> str:
     if uscap_exe:
         return uscap_exe
+    # PyInstaller / frozen single-file executable: sys.executable IS the uscap binary itself
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).resolve())
     argv0 = Path(sys.argv[0]) if sys.argv else None
     if argv0 and argv0.name == "uscap" and argv0.exists():
         return str(argv0.resolve())

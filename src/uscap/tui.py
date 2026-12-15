@@ -15,6 +15,7 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import Button, DataTable, Footer, Header, Input, Select, Static
 
 from uscap.capture import (
@@ -116,6 +117,7 @@ class UscapApp(App[None]):
     SEARCH_DEBOUNCE_SEC: float = 0.12
     ASYNC_EXPORT_THRESHOLD: int = 2_000
     MAX_TABLE_ROWS: int = 5_000
+    LIVE_STREAM_ROWS: int = 500
     MAX_BUFFER_PACKETS: int = 50_000
     MAX_BUFFER_BYTES: int = 128 * 1024 * 1024
     INSPECTOR_PREVIEW_BYTES: int = 4_096
@@ -629,9 +631,10 @@ class UscapApp(App[None]):
             delta_str,
         )
 
-    def _render_latest_window(self, table: DataTable) -> None:
+    def _render_latest_window(self, table: DataTable, *, max_rows: int | None = None) -> None:
         """Replace DataTable contents with the bounded latest matching window in one pass."""
-        window = list(self._latest_matching)[-self.MAX_TABLE_ROWS :]
+        cap = self.MAX_TABLE_ROWS if max_rows is None else min(self.MAX_TABLE_ROWS, max_rows)
+        window = list(self._latest_matching)[-cap:]
         table.clear()
         self._table_row_keys.clear()
         self._visible_packets = deque(window)
@@ -690,10 +693,24 @@ class UscapApp(App[None]):
         self._sync_start_button()
         # Flush any trailing packets (e.g. orphan pending submits) emitted during stop()
         self._flush_pending_packets()
+        # Expand live-stream tail window back to full MAX_TABLE_ROWS (5,000) for post-capture browse
+        try:
+            table = self.query_one("#packet-table", DataTable)
+        except NoMatches:
+            return
+        if len(self._latest_matching) > table.row_count:
+            self._render_latest_window(table)
+            if self._autoscroll:
+                self._follow_bottom(table)
+            self._update_status_bar()
 
     def _flush_pending_packets(self) -> None:
         """Periodic 75ms batch flush from pending queue into DataTable (Invariant #5)."""
         if not self.is_mounted:
+            return
+        try:
+            table = self.query_one("#packet-table", DataTable)
+        except NoMatches:
             return
         batch: list[UnifiedPacket] = []
         with self._pending_lock:
@@ -701,7 +718,6 @@ class UscapApp(App[None]):
                 batch.append(self._pending.popleft())
 
         now = time.monotonic()
-        table = self.query_one("#packet-table", DataTable)
 
         # Detect manual scrollbar drag upward between ticks before appending new rows
         if self._skip_scroll_check:
@@ -729,57 +745,71 @@ class UscapApp(App[None]):
                         self._latest_matching.popleft()
 
             if matched:
-                projected = table.row_count + len(matched)
-                excess = projected - self.MAX_TABLE_ROWS
-                if excess <= 0:
-                    for pkt in matched:
-                        row_key = str(pkt.seq)
-                        table.add_row(*self._row_cells(pkt), key=row_key)
-                        self._table_row_keys.append(row_key)
-                        self._visible_packets.append(pkt)
-                    if self._autoscroll:
-                        self._follow_bottom(table)
-                elif not self._autoscroll:
-                    # Keep the user's scrolled viewport rock-steady while continuing capture
+                if self._capturing and not self._autoscroll:
+                    # Keep the user's scrolled viewport 100% frozen & zero-CPU while paused
                     self._table_dirty = True
                     self._deferred_new_count += len(matched)
-                elif (
-                    excess <= self._SMALL_PRUNE_THRESHOLD
-                    and len(matched) <= self._SMALL_PRUNE_THRESHOLD
-                ):
-                    for pkt in matched:
-                        row_key = str(pkt.seq)
-                        table.add_row(*self._row_cells(pkt), key=row_key)
-                        self._table_row_keys.append(row_key)
-                        self._visible_packets.append(pkt)
-                    while len(self._table_row_keys) > self.MAX_TABLE_ROWS:
-                        old_key = self._table_row_keys.popleft()
-                        if self._visible_packets:
-                            self._visible_packets.popleft()
-                        try:
-                            table.remove_row(old_key)
-                        except Exception:
-                            pass
-                    self._follow_bottom(table)
-                elif now - self._last_bulk_rebuild >= self.OVERFLOW_REBUILD_INTERVAL_SEC:
-                    # Avoid O(N^2) per-row remove_row() storms under heavy USB bursts
-                    self._render_latest_window(table)
-                    self._follow_bottom(table)
                 else:
-                    self._table_dirty = True
-                    self._deferred_new_count += len(matched)
+                    # During live high-rate capture with Follow=ON, cap live table rebuilds to
+                    # LIVE_STREAM_ROWS (500 -> ~13ms vs 5000 -> ~300ms); stopping expands to 5,000.
+                    active_cap = (
+                        min(self.MAX_TABLE_ROWS, self.LIVE_STREAM_ROWS)
+                        if self._capturing
+                        else self.MAX_TABLE_ROWS
+                    )
+                    projected = table.row_count + len(matched)
+                    excess = projected - active_cap
+                    if excess <= 0:
+                        for pkt in matched:
+                            row_key = str(pkt.seq)
+                            table.add_row(*self._row_cells(pkt), key=row_key)
+                            self._table_row_keys.append(row_key)
+                            self._visible_packets.append(pkt)
+                        if self._autoscroll:
+                            self._follow_bottom(table)
+                    elif (
+                        excess <= self._SMALL_PRUNE_THRESHOLD
+                        and len(matched) <= self._SMALL_PRUNE_THRESHOLD
+                    ):
+                        for pkt in matched:
+                            row_key = str(pkt.seq)
+                            table.add_row(*self._row_cells(pkt), key=row_key)
+                            self._table_row_keys.append(row_key)
+                            self._visible_packets.append(pkt)
+                        while len(self._table_row_keys) > active_cap:
+                            old_key = self._table_row_keys.popleft()
+                            if self._visible_packets:
+                                self._visible_packets.popleft()
+                            try:
+                                table.remove_row(old_key)
+                            except Exception:
+                                pass
+                        self._follow_bottom(table)
+                    elif now - self._last_bulk_rebuild >= self.OVERFLOW_REBUILD_INTERVAL_SEC:
+                        # Avoid O(N^2) per-row remove_row() storms under heavy USB bursts
+                        self._render_latest_window(table, max_rows=active_cap)
+                        self._follow_bottom(table)
+                    else:
+                        self._table_dirty = True
+                        self._deferred_new_count += len(matched)
         elif (
             self._table_dirty
             and self._autoscroll
             and (now - self._last_bulk_rebuild >= self.OVERFLOW_REBUILD_INTERVAL_SEC)
         ):
-            self._render_latest_window(table)
+            active_cap = (
+                min(self.MAX_TABLE_ROWS, self.LIVE_STREAM_ROWS)
+                if self._capturing
+                else self.MAX_TABLE_ROWS
+            )
+            self._render_latest_window(table, max_rows=active_cap)
             self._follow_bottom(table)
 
-        # Check live session stats & graceful PNP remove auto-stop (non-blocking)
+        # Lock-free, ioctl-free live session check (NEVER call ioctl on the UI thread)
         if self._capturing and self._session is not None:
-            stats = self._session.stats()
-            self._dropped_packets = stats.dropped_packets
+            self._dropped_packets = getattr(
+                self._session, "dropped_packets", self._dropped_packets
+            )
             if not self._session.is_running():
                 self._start_async_stop(self._session, reason="Capture stopped.")
 
@@ -858,8 +888,11 @@ class UscapApp(App[None]):
         )
         if status_str == self._last_status_text:
             return
+        try:
+            bar = self.query_one("#status-bar", Static)
+        except NoMatches:
+            return
         self._last_status_text = status_str
-        bar = self.query_one("#status-bar", Static)
         bar.update(Text(status_str))
 
     def _schedule_inspector_update(self, pkt: UnifiedPacket | None) -> None:
@@ -877,7 +910,12 @@ class UscapApp(App[None]):
         if not inspector.display:
             return
 
-        if gap >= self.INSPECTOR_IDLE_GAP_SEC and self._inspector_timer is None:
+        high_rate_follow = self._capturing and self._autoscroll and self._pkt_rate >= 100.0
+        if (
+            not high_rate_follow
+            and gap >= self.INSPECTOR_IDLE_GAP_SEC
+            and self._inspector_timer is None
+        ):
             self._update_inspector(pkt)
             return
 
@@ -1361,7 +1399,12 @@ class UscapApp(App[None]):
         if self._autoscroll:
             table = self.query_one("#packet-table", DataTable)
             if self._table_dirty:
-                self._render_latest_window(table)
+                cap = (
+                    min(self.MAX_TABLE_ROWS, self.LIVE_STREAM_ROWS)
+                    if self._capturing
+                    else self.MAX_TABLE_ROWS
+                )
+                self._render_latest_window(table, max_rows=cap)
             self._follow_bottom(table)
             self._notice = "Follow resumed."
         else:

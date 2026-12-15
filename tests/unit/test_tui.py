@@ -858,6 +858,76 @@ async def test_tui_async_export_and_zero_duplicate_session_buffer(tmp_path: Path
         assert len(app.last_export_path.read_text(encoding="utf-8").splitlines()) == 10
 
 
+async def test_tui_live_capture_never_calls_blocking_stats_and_expands_on_stop(
+    tmp_path: Path,
+) -> None:
+    class _NoMainThreadStatsSession(_MockSession):
+        def __init__(self, config: CaptureConfig) -> None:
+            super().__init__(config)
+            self.dropped_packets = 7
+            self.stats_calls = 0
+
+        def stats(self) -> CaptureStats:
+            self.stats_calls += 1
+            return super().stats()
+
+    sessions: list[_NoMainThreadStatsSession] = []
+
+    def factory(cfg: CaptureConfig) -> _NoMainThreadStatsSession:
+        sess = _NoMainThreadStatsSession(cfg)
+        sessions.append(sess)
+        return sess
+
+    app = UscapApp(
+        session_factory=factory,  # type: ignore[arg-type]
+        device_scanner=lambda: [_mock_device()],
+        initial_dev="1.12",
+        export_dir=tmp_path,
+    )
+    app.LIVE_STREAM_ROWS = 50
+    app.MAX_TABLE_ROWS = 200
+
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        sess = sessions[0]
+
+        for i in range(1, 151):
+            sess.emit(
+                UnifiedPacket(
+                    seq=i,
+                    ts_us=i * 100,
+                    rel_us=float(i * 100),
+                    delta_us=100.0,
+                    layer="USB",
+                    dev="1.12",
+                    ep="EP1 IN",
+                    phase=Phase.IN,
+                    raw_hex="aa bb cc dd",
+                    full_len=4,
+                    desc=f"IN #{i}",
+                )
+            )
+
+        await asyncio.sleep(0.20)
+        await pilot.pause()
+
+        # Live UI tick must read lock-free dropped_packets, NEVER call blocking stats()/ioctl
+        assert sess.stats_calls == 0
+        assert app._dropped_packets == 7
+        table = app.query_one("#packet-table", DataTable)
+        # During live streaming, table is capped at LIVE_STREAM_ROWS (50) for low CPU
+        assert table.row_count == 50
+
+        # Stopping expands table cleanly to all 150 (up to MAX_TABLE_ROWS=200)
+        await pilot.press("s")
+        await asyncio.sleep(0.15)
+        await pilot.pause()
+        assert table.row_count == 150
+
+
+
 
 
 

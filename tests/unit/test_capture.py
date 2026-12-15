@@ -930,4 +930,37 @@ def test_capture_session_enforces_max_buffer_bytes_budget(tmp_path: Path) -> Non
     assert kept[-1].seq == 10
 
 
+def test_usbmon_kernel_reader_opens_nonblocking_and_exposes_cached_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from uscap.capture import UsbmonKernelReader
+
+    opened_flags: list[int] = []
+
+    def fake_open(_path: str, flags: int) -> int:
+        opened_flags.append(flags)
+        return 99
+
+    def fake_ioctl(_fd: int, _req: int, _arg: object = 0, _mut: bool = False) -> int:
+        return 0
+
+    monkeypatch.setattr("uscap.capture.os.open", fake_open)
+    monkeypatch.setattr("uscap.capture.os.close", lambda _fd: None)
+    monkeypatch.setattr("uscap.capture.fcntl.ioctl", fake_ioctl)
+
+    cal = ClockCalibrator(clock_gettime_ns=lambda _: 1_000_000_000)
+    dec = UsbmonDecoder(bus=1, addr=12, protocol="BOT", calibrator=cal)
+    reader = UsbmonKernelReader(bus=1, decoder=dec)
+    reader.open()
+    try:
+        assert len(opened_flags) == 1
+        assert bool(opened_flags[0] & os.O_NONBLOCK)
+        assert reader.cached_dropped == 0
+    finally:
+        reader.close()
+
+
+
 

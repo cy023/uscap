@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import fcntl
 import heapq
 import mmap
@@ -837,11 +838,19 @@ class UsbmonKernelReader:
         self._fd: int | None = None
         self._mm: mmap.mmap | None = None
         self._ring_size = 0
+        self._cached_dropped: int = 0
+
+    @property
+    def cached_dropped(self) -> int:
+        """Lock-free cached kernel dropped count refreshed on the usbmon worker thread."""
+        return self._cached_dropped
 
     def open(self) -> None:
         dev_path = f"/dev/usbmon{self.bus}"
         try:
-            self._fd = os.open(dev_path, os.O_RDONLY)
+            # Always use O_NONBLOCK so MON_IOCX_MFETCH / GETX never block inside the kernel
+            # when an in-flight USB ioctl/URB has not completed yet.
+            self._fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"USB capture device '{dev_path}' not found. "
@@ -874,13 +883,14 @@ class UsbmonKernelReader:
 
     def read_dropped(self) -> int:
         if self._fd is None:
-            return 0
+            return self._cached_dropped
         stats = _MonBinStats()
         try:
             fcntl.ioctl(self._fd, MON_IOCG_STATS, stats, True)
-            return int(stats.dropped)
+            self._cached_dropped = int(stats.dropped)
+            return self._cached_dropped
         except OSError:
-            return 0
+            return self._cached_dropped
 
     def run_loop(
         self,
@@ -911,14 +921,30 @@ class UsbmonKernelReader:
         ring_size = self._ring_size
         fetch_cap = self.fetch_cap_bytes
         feed = self.decoder.feed_header_and_data
+        last_stats_ts = time.monotonic()
         while not stop_event.is_set():
             ready, _, _ = select.select([self._fd], [], [], 0.05)
+            now = time.monotonic()
+            if now - last_stats_ts >= 0.5:
+                self.read_dropped()
+                last_stats_ts = now
             if not ready:
+                if nflush > 0:
+                    # Flush previously consumed slots so the kernel ring stays clear while idle
+                    flush_req = _MonBinMfetch(offvec=offvec, nfetch=0, nflush=nflush)
+                    try:
+                        fcntl.ioctl(self._fd, MON_IOCX_MFETCH, flush_req, True)
+                        nflush = 0
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                            break
                 continue
             mfetch = _MonBinMfetch(offvec=offvec, nfetch=vec_len, nflush=nflush)
             try:
                 fcntl.ioctl(self._fd, MON_IOCX_MFETCH, mfetch, True)
-            except OSError:
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    continue
                 break
             count = int(mfetch.nfetch)
             nflush = count
@@ -950,8 +976,13 @@ class UsbmonKernelReader:
         getx_alloc = min(self.fetch_cap_bytes, 256 * 1024)
         hdr_buf = (ctypes.c_ubyte * USBMON_HEADER_STRUCT.size)()
         data_buf = (ctypes.c_ubyte * getx_alloc)()
+        last_stats_ts = time.monotonic()
         while not stop_event.is_set():
             ready, _, _ = select.select([self._fd], [], [], 0.05)
+            now = time.monotonic()
+            if now - last_stats_ts >= 0.5:
+                self.read_dropped()
+                last_stats_ts = now
             if not ready:
                 continue
             req = _MonBinGet(
@@ -961,7 +992,9 @@ class UsbmonKernelReader:
             )
             try:
                 fcntl.ioctl(self._fd, MON_IOCX_GETX, req, True)
-            except OSError:
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                    continue
                 break
             fields = USBMON_HEADER_STRUCT.unpack_from(bytes(hdr_buf), 0)
             hdr = UsbmonHeader(*fields)
@@ -1740,6 +1773,16 @@ class CaptureSession:
     def snapshot(self) -> list[UnifiedPacket]:
         with self._lock:
             return list(self._buffer)
+
+    @property
+    def dropped_packets(self) -> int:
+        """Lock-free, ioctl-free snapshot of kernel dropped packets for live UI polling."""
+        if self._usb_worker is None:
+            return 0
+        cached = getattr(self._usb_worker, "cached_dropped", None)
+        if cached is not None:
+            return int(cached)
+        return 0
 
     def stats(self) -> CaptureStats:
         dropped = self._usb_worker.read_dropped() if self._usb_worker is not None else 0

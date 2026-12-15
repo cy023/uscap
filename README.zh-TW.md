@@ -134,6 +134,28 @@ sudo .venv/bin/uscap setup --persist         # 或直接：sudo .venv/bin/uscap 
 
 </details>
 
+<details>
+<summary><strong>獨立單一執行檔打包（目標機免安裝 Python）</strong></summary>
+
+透過 PyInstaller 打包成單一 ELF 執行檔（`dist/uscap`）：
+
+```bash
+# 本機打包（相容於 glibc 版本 >= 打包機的同架構 Linux）：
+.venv/bin/pip install -e ".[build]"
+./scripts/build_binary.sh
+
+# 複製到目標 Linux 機器直接執行（免 Python、免 venv）：
+chmod +x uscap
+sudo ./uscap tui                             # 臨時測試機零設定直接抓包
+# 或安裝至系統路徑並啟用開機持久化：
+sudo install -m 0755 uscap /usr/local/bin/uscap
+sudo uscap setup --persist
+```
+
+> **舊版 Linux 相容性（如 Ubuntu 20.04 / 系統 Python 3.8 機器）**：執行 GitHub Actions 工作流程 `.github/workflows/build-binary.yml`（手動點 **Run workflow** 或推送 `v*` tag），系統會在 AlmaLinux 8（`glibc 2.28`）容器內編譯出 `uscap-linux-x86_64`，可直接相容 Ubuntu 20.04～26.04、Debian 10+、RHEL 8+ 與 WSL 2。
+
+</details>
+
 ---
 
 ## 使用方式

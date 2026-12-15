@@ -134,6 +134,28 @@ sudo .venv/bin/uscap setup --persist         # or simply: sudo .venv/bin/uscap t
 
 </details>
 
+<details>
+<summary><strong>Standalone Single-File Binary (Zero Python Required on Target)</strong></summary>
+
+Build a self-contained single ELF executable (`dist/uscap`) via PyInstaller:
+
+```bash
+# Build locally (compatible with hosts having glibc >= build host):
+.venv/bin/pip install -e ".[build]"
+./scripts/build_binary.sh
+
+# Run on target Linux machine (no Python / venv required):
+chmod +x uscap
+sudo ./uscap tui                             # zero-setup one-off capture
+# or install system-wide with boot persistence:
+sudo install -m 0755 uscap /usr/local/bin/uscap
+sudo uscap setup --persist
+```
+
+> **Older Linux compatibility (e.g., Ubuntu 20.04 / Python 3.8 hosts)**: Trigger the GitHub Actions workflow `.github/workflows/build-binary.yml` (manual **Run workflow** or push a `v*` tag). It builds inside AlmaLinux 8 (`glibc 2.28`), producing a portable `uscap-linux-x86_64` binary that runs across Ubuntu 20.04–26.04, Debian 10+, RHEL 8+, and WSL 2.
+
+</details>
+
 ---
 
 ## Usage
